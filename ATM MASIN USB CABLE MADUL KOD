@@ -1,0 +1,1337 @@
+// ==========================================================
+// AFUMA WATER ATM - USB TYPE-C EDITION (CLASSIC PRO LOGIC)
+// ==========================================================
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <vector>
+#include <time.h>
+
+const char* STA_SSID = "usman water";
+const char* STA_PASS = "Usman@1585";
+
+// فائر بیس پروجیکٹ سیٹنگز
+const char* FIREBASE_PROJECT_ID = "kist-65357";
+const char* FIREBASE_API_KEY    = "AIzaSyDp--gVk61VaLCK-4yygwN8Oj9CpDIp05E";
+
+String machineDocId    = "";
+String machineNumber   = "1";
+String machineLocation = "Afuma Water Point";
+
+#define PIN_RELAY        4
+#define PIN_FLOW_SENSOR  5
+#define PIN_LIMIT_SWITCH 6
+
+// آپ کے ریلے ماڈیول (3.3V VCC) کے مطابق Active-LOW سیٹنگ
+#define RELAY_ACTIVE_LOW true
+
+SemaphoreHandle_t dataMutex;
+
+struct CustomerRecord {
+  String rawPhone;
+  String normPhone;
+  String name;
+  String password;
+  String pin;
+  String machineNum;
+  float balance;
+  bool dirty;
+};
+
+std::vector<CustomerRecord> customersCache;
+
+volatile uint32_t pulseCount = 0;
+volatile uint32_t lastPulseMicros = 0;
+
+float pricePerLiter  = 10.0;
+float pulsesPerLiter = 580.0;
+
+float lastDispensedLiters  = 0.0;
+float lastDispensedAmount  = 0.0;
+String lastDispensedDate   = "--/--/----";
+String lastDispensedTime   = "--:--:--";
+String lastDispensedCust   = "";
+
+volatile bool sessionActive   = false;
+volatile bool sessionPaused   = false;
+volatile bool dispensingNow   = false;
+String activePhone            = "";
+String activeName             = "";
+String activeSessionToken     = "";
+float activeStartBal          = 0.0;
+float activeCurrentBal        = 0.0;
+float sessionLiters           = 0.0;
+float sessionCost             = 0.0;
+float targetLiters            = 0.0;
+volatile uint32_t targetPulses = 0;
+volatile uint32_t sessionStartPulses = 0;
+
+unsigned long lastSessionActivityMs = 0;
+const unsigned long SESSION_TIMEOUT_MS = 180000;
+
+// ڈیٹا لینے کا ٹائم: 4 گھنٹے | ڈیٹا بھیجنے کا ٹائم: 2 گھنٹے
+const unsigned long DOWNLOAD_DATA_INTERVAL_MS = 4UL * 3600000UL;
+const unsigned long UPLOAD_DATA_INTERVAL_MS   = 2UL * 3600000UL;
+
+volatile bool forceManualSyncNow = false;
+volatile bool syncInProgress     = false;
+
+volatile bool isFirebaseOnline   = false;
+volatile int savedCustomersCount = 0;
+String netDiagCode = "OFFLINE";
+
+String serialBuffer = "";
+unsigned long lastUsbStatusPushMs = 0;
+
+float extractFirestoreNumber(JsonVariant fieldObj) {
+  if (fieldObj.isNull() || !fieldObj.is<JsonObject>()) return 0.0f;
+  JsonObject obj = fieldObj.as<JsonObject>();
+  if (!obj["doubleValue"].isNull()) {
+    if (obj["doubleValue"].is<const char*>()) return String((const char*)obj["doubleValue"]).toFloat();
+    return obj["doubleValue"].as<float>();
+  }
+  if (!obj["integerValue"].isNull()) {
+    if (obj["integerValue"].is<const char*>()) return String((const char*)obj["integerValue"]).toFloat();
+    return obj["integerValue"].as<float>();
+  }
+  return 0.0f;
+}
+
+String extractFirestoreString(JsonVariant fieldObj) {
+  if (fieldObj.isNull() || !fieldObj.is<JsonObject>()) return "";
+  JsonObject obj = fieldObj.as<JsonObject>();
+  if (!obj["stringValue"].isNull()) {
+    return String((const char*)obj["stringValue"]);
+  }
+  if (!obj["integerValue"].isNull()) {
+    if (obj["integerValue"].is<const char*>()) return String((const char*)obj["integerValue"]);
+    return String(obj["integerValue"].as<long>());
+  }
+  return "";
+}
+
+// فلٹر شدہ انٹرپٹ: صرف والو آن ہونے پر پلس گنے گا
+void IRAM_ATTR flowPulseISR() {
+  if (!dispensingNow || sessionPaused || !sessionActive) {
+    return;
+  }
+  uint32_t now = micros();
+  if ((uint32_t)(now - lastPulseMicros) < 1500) {
+    return;
+  }
+  lastPulseMicros = now;
+  pulseCount++;
+  if (targetPulses > 0) {
+    if ((pulseCount - sessionStartPulses) >= targetPulses) {
+      digitalWrite(PIN_RELAY, RELAY_ACTIVE_LOW ? HIGH : LOW);
+      dispensingNow = false;
+    }
+  }
+}
+
+uint32_t getSafePulseCount() {
+  noInterrupts();
+  uint32_t c = pulseCount;
+  interrupts();
+  return c;
+}
+
+void setRelay(bool state) {
+  digitalWrite(PIN_RELAY, RELAY_ACTIVE_LOW ? (state ? LOW : HIGH) : (state ? HIGH : LOW));
+}
+
+bool isBottlePlaced() {
+  return digitalRead(PIN_LIMIT_SWITCH) == LOW;
+}
+
+void syncClockFromHttpHeader(String httpDate) {
+  if (httpDate.length() < 25) return;
+  int comma = httpDate.indexOf(',');
+  if (comma < 0) return;
+  String s = httpDate.substring(comma + 2);
+
+  int day = s.substring(0, 2).toInt();
+  String monStr = s.substring(3, 6);
+  int year = s.substring(7, 11).toInt();
+  int hour = s.substring(12, 14).toInt();
+  int min  = s.substring(15, 17).toInt();
+  int sec  = s.substring(18, 20).toInt();
+
+  const char* months[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+  int mon = 0;
+  for (int i = 0; i < 12; i++) {
+    if (monStr.equalsIgnoreCase(months[i])) { mon = i; break; }
+  }
+
+  struct tm tmUtc = {0};
+  tmUtc.tm_year = year - 1900;
+  tmUtc.tm_mon  = mon;
+  tmUtc.tm_mday = day;
+  tmUtc.tm_hour = hour;
+  tmUtc.tm_min  = min;
+  tmUtc.tm_sec  = sec;
+
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  time_t utcEpoch = mktime(&tmUtc);
+
+  setenv("TZ", "PKT-5", 1);
+  tzset();
+
+  if (utcEpoch > 1700000000) {
+    struct timeval tv;
+    tv.tv_sec = utcEpoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, NULL);
+  }
+}
+
+void getPakistanDateTime(String &outDate, String &outTime, uint64_t &outEpochMs) {
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 2) && timeinfo.tm_year > 120) {
+    char dBuf[16];
+    char tBuf[16];
+    strftime(dBuf, sizeof(dBuf), "%d/%m/%Y", &timeinfo);
+    strftime(tBuf, sizeof(tBuf), "%I:%M:%S %p", &timeinfo);
+    outDate = String(dBuf);
+    outTime = String(tBuf);
+    time_t now;
+    time(&now);
+    outEpochMs = (uint64_t)now * 1000ULL;
+  } else {
+    outDate = "--/--/----";
+    outTime = "--:--:--";
+    outEpochMs = 0ULL;
+  }
+}
+
+String normalizePhone(String raw) {
+  String digits = "";
+  for (size_t i = 0; i < raw.length(); i++) {
+    if (isDigit(raw[i])) digits += raw[i];
+  }
+  if (digits.startsWith("92") && digits.length() >= 12) {
+    digits = "0" + digits.substring(2);
+  }
+  return digits;
+}
+
+void saveConfigToDisk() {
+  File fc = LittleFS.open("/config.json", "w");
+  if (!fc) return;
+  JsonDocument cfg;
+  cfg["pricePerLiter"]  = pricePerLiter;
+  cfg["pulsesPerLiter"] = pulsesPerLiter;
+  cfg["location"]       = machineLocation;
+  cfg["machineNumber"]  = machineNumber;
+  serializeJson(cfg, fc);
+  fc.close();
+}
+
+void saveLastDispensedToDisk() {
+  JsonDocument doc;
+  doc["liters"] = lastDispensedLiters;
+  doc["amount"] = lastDispensedAmount;
+  doc["date"]   = lastDispensedDate;
+  doc["time"]   = lastDispensedTime;
+  doc["cust"]   = lastDispensedCust;
+  File f = LittleFS.open("/last_dispense.json", "w");
+  if (f) {
+    serializeJson(doc, f);
+    f.close();
+  }
+}
+
+void loadLastDispensedFromDisk() {
+  File f = LittleFS.open("/last_dispense.json", "r");
+  if (!f) return;
+  JsonDocument doc;
+  if (!deserializeJson(doc, f)) {
+    lastDispensedLiters = doc["liters"] | 0.0f;
+    lastDispensedAmount = doc["amount"] | 0.0f;
+    lastDispensedDate   = String((const char*)(doc["date"] | "--/--/----"));
+    lastDispensedTime   = String((const char*)(doc["time"] | "--:--:--"));
+    lastDispensedCust   = String((const char*)(doc["cust"] | ""));
+  }
+  f.close();
+}
+
+void loadCustomersIntoRamFromDisk() {
+  File f = LittleFS.open("/customers.json", "r");
+  if (!f) return;
+  JsonDocument doc;
+  if (!deserializeJson(doc, f) && doc.is<JsonArray>()) {
+    customersCache.clear();
+    for (JsonObject c : doc.as<JsonArray>()) {
+      CustomerRecord rec;
+      rec.rawPhone   = String((const char*)(c["phone"] | ""));
+      rec.normPhone  = normalizePhone(rec.rawPhone);
+      rec.name       = String((const char*)(c["name"] | "Customer"));
+      rec.password   = String((const char*)(c["password"] | ""));
+      rec.pin        = String((const char*)(c["pin"] | ""));
+      rec.machineNum = String((const char*)(c["machineNumber"] | ""));
+      rec.balance    = c["balance"] | 0.0f;
+      rec.dirty      = c["dirty"] | false;
+      rec.password.trim();
+      rec.pin.trim();
+      if (rec.normPhone.length() >= 10) {
+        customersCache.push_back(rec);
+      }
+    }
+    savedCustomersCount = customersCache.size();
+  }
+  f.close();
+}
+
+void saveCustomersRamToDisk() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (const auto& rec : customersCache) {
+    JsonObject c = arr.add<JsonObject>();
+    c["phone"]         = rec.rawPhone;
+    c["name"]          = rec.name;
+    c["password"]      = rec.password;
+    c["pin"]           = rec.pin;
+    c["machineNumber"] = rec.machineNum;
+    c["balance"]       = rec.balance;
+    c["dirty"]         = rec.dirty;
+  }
+  File fw = LittleFS.open("/customers.json", "w");
+  if (fw) {
+    serializeJson(doc, fw);
+    fw.close();
+  }
+}
+
+void initStorage() {
+  if (!LittleFS.begin(true)) return;
+
+  if (!LittleFS.exists("/customers.json")) {
+    File f = LittleFS.open("/customers.json", "w");
+    f.print("[]");
+    f.close();
+  } else {
+    loadCustomersIntoRamFromDisk();
+  }
+  if (!LittleFS.exists("/pending_usage.json")) {
+    File f = LittleFS.open("/pending_usage.json", "w");
+    f.print("[]");
+    f.close();
+  }
+  if (!LittleFS.exists("/config.json")) {
+    saveConfigToDisk();
+  } else {
+    File f = LittleFS.open("/config.json", "r");
+    JsonDocument doc;
+    if (!deserializeJson(doc, f)) {
+      float savedRate   = doc["pricePerLiter"] | 10.0f;
+      float savedPulses = doc["pulsesPerLiter"] | 580.0f;
+      if (savedRate > 0) pricePerLiter = savedRate;
+      if (savedPulses > 0) pulsesPerLiter = savedPulses;
+      machineLocation = String((const char*)(doc["location"] | "Afuma Water Point"));
+      machineNumber   = String((const char*)(doc["machineNumber"] | "1"));
+    }
+    f.close();
+  }
+  loadLastDispensedFromDisk();
+}
+
+String firestoreBaseUrl() {
+  return String("https://firestore.googleapis.com/v1/projects/") + FIREBASE_PROJECT_ID + "/databases/(default)/documents";
+}
+
+bool findCustomerNameByPhoneFastLocal(String phone, String &outName, float &outBal) {
+  String normPhone = normalizePhone(phone);
+  if (normPhone.length() == 0) return false;
+
+  if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(15)) != pdTRUE) return false;
+  bool found = false;
+  for (const auto& rec : customersCache) {
+    if (rec.normPhone == normPhone) {
+      outName = rec.name;
+      outBal  = rec.balance;
+      found   = true;
+      break;
+    }
+  }
+  xSemaphoreGive(dataMutex);
+  return found;
+}
+
+int authenticateCustomerFastLocal(String phone, String password, String pin, String &outPhone, String &outName, float &outBal) {
+  String normPhone = normalizePhone(phone);
+  password.trim();
+  pin.trim();
+  if (normPhone.length() == 0) return 1;
+
+  if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(15)) != pdTRUE) return 1;
+  int status = 1;
+  for (const auto& rec : customersCache) {
+    if (rec.normPhone == normPhone) {
+      if (rec.password.length() > 0 && rec.password != password) {
+        status = 2;
+      } else if (rec.pin != pin) {
+        status = 3;
+      } else {
+        outPhone = rec.rawPhone;
+        outName  = rec.name;
+        outBal   = rec.balance;
+        status   = 0;
+      }
+      break;
+    }
+  }
+  xSemaphoreGive(dataMutex);
+  return status;
+}
+
+void commitUsageLocally(String phone, String name, float liters, float cost, float newBal) {
+  if (liters <= 0.005) return;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+
+  float roundedBal = round(newBal * 100.0) / 100.0;
+  for (auto& rec : customersCache) {
+    if (rec.rawPhone == phone) {
+      rec.balance = roundedBal;
+      rec.dirty   = true;
+      break;
+    }
+  }
+  saveCustomersRamToDisk();
+
+  String dateStr, timeStr;
+  uint64_t epochMs = 0;
+  getPakistanDateTime(dateStr, timeStr, epochMs);
+
+  lastDispensedLiters = round(liters * 100.0) / 100.0;
+  lastDispensedAmount = round(cost * 100.0) / 100.0;
+  lastDispensedDate   = dateStr;
+  lastDispensedTime   = timeStr;
+  lastDispensedCust   = name;
+  saveLastDispensedToDisk();
+
+  File fu = LittleFS.open("/pending_usage.json", "r");
+  JsonDocument usageDoc;
+  deserializeJson(usageDoc, fu);
+  fu.close();
+
+  if (!usageDoc.is<JsonArray>()) usageDoc.to<JsonArray>();
+
+  uint32_t usedPulses = (uint32_t)round(liters * pulsesPerLiter);
+
+  JsonObject rec = usageDoc.add<JsonObject>();
+  rec["phone"]         = phone;
+  rec["customerPhone"] = phone;
+  rec["name"]          = name;
+  rec["machineId"]     = machineDocId;
+  rec["machineNumber"] = machineNumber;
+  rec["liters"]        = lastDispensedLiters;
+  rec["pulses"]        = usedPulses;
+  rec["amount"]        = lastDispensedAmount;
+  rec["ratePerLiter"]  = pricePerLiter;
+  rec["date"]          = dateStr;
+  rec["time"]          = timeStr;
+  rec["timestampMs"]   = epochMs;
+
+  File fuw = LittleFS.open("/pending_usage.json", "w");
+  serializeJson(usageDoc, fuw);
+  fuw.close();
+
+  xSemaphoreGive(dataMutex);
+}
+
+void finishAndCloseSession() {
+  setRelay(false);
+  dispensingNow = false;
+  sessionPaused = false;
+  if (sessionLiters > 0.005) {
+    commitUsageLocally(activePhone, activeName, sessionLiters, sessionCost, activeCurrentBal);
+  }
+  targetLiters       = 0.0;
+  targetPulses       = 0;
+  activeSessionToken = "";
+  sessionActive      = false;
+}
+
+void sendUsbStatus(String tok = "") {
+  bool isOwner = (sessionActive && (tok.length() == 0 || tok == activeSessionToken));
+
+  JsonDocument res;
+  res["type"]          = "status";
+  res["active"]        = (bool)sessionActive;
+  res["isOwner"]       = isOwner;
+  res["online"]        = (bool)isFirebaseOnline;
+  res["syncing"]       = (bool)syncInProgress;
+  res["wifiConnected"] = (WiFi.status() == WL_CONNECTED);
+  res["custCount"]     = (int)savedCustomersCount;
+  res["machineNumber"] = machineNumber;
+  res["machineId"]     = machineDocId;
+  res["diag"]          = netDiagCode;
+  res["bottlePlaced"]  = isBottlePlaced();
+  res["rate"]          = pricePerLiter;
+  res["pulses"]        = pulsesPerLiter;
+  res["lastLiters"]    = lastDispensedLiters;
+  res["lastAmount"]    = lastDispensedAmount;
+  res["lastDate"]      = lastDispensedDate;
+  res["lastTime"]      = lastDispensedTime;
+
+  if (sessionActive) {
+    res["paused"]       = (bool)sessionPaused;
+    res["dispensing"]   = (bool)dispensingNow;
+    res["name"]         = activeName;
+    res["phone"]        = activePhone;
+    res["balance"]      = activeCurrentBal;
+    res["liters"]       = sessionLiters;
+    res["cost"]         = sessionCost;
+    res["targetLiters"] = targetLiters;
+  }
+
+  serializeJson(res, Serial);
+  Serial.println();
+}
+
+void processUsbCommand(String cmdLine) {
+  cmdLine.trim();
+  if (cmdLine.length() == 0) return;
+
+  JsonDocument req;
+  if (deserializeJson(req, cmdLine)) return;
+
+  String cmd = String((const char*)(req["cmd"] | ""));
+
+  if (cmd == "SYNC_NOW") {
+    forceManualSyncNow = true;
+    sendUsbStatus();
+  }
+  else if (cmd == "STATUS") {
+    String tok = String((const char*)(req["token"] | ""));
+    sendUsbStatus(tok);
+  }
+  else if (cmd == "CHECK_NAME") {
+    String phone = String((const char*)(req["phone"] | ""));
+    String outName;
+    float outBal = 0.0;
+    JsonDocument res;
+    res["type"] = "check_name";
+    if (findCustomerNameByPhoneFastLocal(phone, outName, outBal)) {
+      res["found"]   = true;
+      res["name"]    = outName;
+      res["balance"] = outBal;
+    } else {
+      res["found"] = false;
+    }
+    serializeJson(res, Serial);
+    Serial.println();
+  }
+  else if (cmd == "VERIFY_PIN") {
+    String phone    = String((const char*)(req["phone"] | ""));
+    String password = String((const char*)(req["password"] | ""));
+    String pin      = String((const char*)(req["pin"] | ""));
+    String outPhone, outName;
+    float outBal = 0.0;
+
+    JsonDocument res;
+    res["type"] = "verify_pin";
+    int authRes = authenticateCustomerFastLocal(phone, password, pin, outPhone, outName, outBal);
+    if (authRes == 1) {
+      res["success"] = false; res["code"] = "NOT_REGISTERED";
+    } else if (authRes == 2) {
+      res["success"] = false; res["code"] = "WRONG_PASSWORD";
+    } else if (authRes == 3) {
+      res["success"] = false; res["code"] = "WRONG_PIN";
+    } else if (outBal <= 0.1) {
+      res["success"] = false; res["code"] = "ZERO_BALANCE";
+    } else {
+      res["success"] = true;
+      res["name"]    = outName;
+      res["balance"] = outBal;
+    }
+    serializeJson(res, Serial);
+    Serial.println();
+  }
+  else if (cmd == "LOGIN") {
+    JsonDocument res;
+    res["type"] = "login";
+    if (sessionActive) {
+      res["success"]   = false;
+      res["messageEn"] = "Machine is busy! Please wait.";
+      res["messageUr"] = "مشین مصروف ہے! براہِ کرم انتظار کریں۔";
+      serializeJson(res, Serial);
+      Serial.println();
+      return;
+    }
+
+    String phone    = String((const char*)(req["phone"] | ""));
+    String password = String((const char*)(req["password"] | ""));
+    String pin      = String((const char*)(req["pin"] | ""));
+    float reqLiters = req["liters"] | 0.0f;
+
+    String outPhone, outName;
+    float outBal = 0.0;
+    int authRes = authenticateCustomerFastLocal(phone, password, pin, outPhone, outName, outBal);
+    if (authRes == 1) {
+      res["success"] = false; res["code"] = "NOT_REGISTERED";
+      serializeJson(res, Serial); Serial.println(); return;
+    }
+    if (authRes == 2) {
+      res["success"] = false; res["code"] = "WRONG_PASSWORD";
+      serializeJson(res, Serial); Serial.println(); return;
+    }
+    if (authRes == 3) {
+      res["success"] = false; res["code"] = "WRONG_PIN";
+      serializeJson(res, Serial); Serial.println(); return;
+    }
+    if (outBal <= 0.1) {
+      res["success"] = false; res["code"] = "ZERO_BALANCE";
+      serializeJson(res, Serial); Serial.println(); return;
+    }
+
+    bool wasCapped = false;
+    float maxAvailLiters = (pricePerLiter > 0) ? (outBal / pricePerLiter) : 0.0f;
+
+    if (reqLiters > 0.005) {
+      float reqCost = reqLiters * pricePerLiter;
+      if (reqCost > (outBal + 0.01)) {
+        targetLiters = maxAvailLiters;
+        targetPulses = (uint32_t)round(targetLiters * pulsesPerLiter);
+        wasCapped = true;
+      } else {
+        targetLiters = reqLiters;
+        targetPulses = (uint32_t)round(reqLiters * pulsesPerLiter);
+      }
+    } else {
+      targetLiters = 0.0;
+      targetPulses = 0;
+    }
+
+    activeSessionToken    = String(millis()) + "_" + String(esp_random());
+    activePhone           = outPhone;
+    activeName            = outName;
+    activeStartBal        = outBal;
+    activeCurrentBal      = outBal;
+    sessionLiters         = 0.0;
+    sessionCost           = 0.0;
+    sessionStartPulses    = getSafePulseCount();
+    dispensingNow         = false;
+    sessionPaused         = false;
+    lastSessionActivityMs = millis();
+    sessionActive         = true;
+
+    if (isBottlePlaced()) {
+      dispensingNow = true;
+      setRelay(true);
+    }
+
+    res["success"]      = true;
+    res["token"]        = activeSessionToken;
+    res["capped"]       = wasCapped;
+    res["targetLiters"] = targetLiters;
+    res["availBal"]     = outBal;
+    serializeJson(res, Serial);
+    Serial.println();
+    sendUsbStatus(activeSessionToken);
+  }
+  else if (cmd == "STOP") {
+    if (sessionActive) {
+      sessionPaused = true;
+      dispensingNow = false;
+      setRelay(false);
+      lastSessionActivityMs = millis();
+    }
+    sendUsbStatus();
+  }
+  else if (cmd == "RESUME") {
+    if (sessionActive) {
+      sessionPaused = false;
+      lastSessionActivityMs = millis();
+      if (isBottlePlaced()) {
+        dispensingNow = true;
+        setRelay(true);
+      }
+    }
+    sendUsbStatus();
+  }
+  else if (cmd == "LOGOUT") {
+    if (sessionActive) {
+      finishAndCloseSession();
+    }
+    sendUsbStatus();
+  }
+}
+
+void pushPendingUsageToFirebase() {
+  if (sessionActive || WiFi.status() != WL_CONNECTED) return;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  File fu = LittleFS.open("/pending_usage.json", "r");
+  JsonDocument usageDoc;
+  deserializeJson(usageDoc, fu);
+  fu.close();
+  xSemaphoreGive(dataMutex);
+
+  if (!usageDoc.is<JsonArray>() || usageDoc.as<JsonArray>().size() == 0) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(3500);
+  HTTPClient http;
+  http.setTimeout(3500);
+  http.useHTTP10(true);
+  const char* headerKeys[] = {"Date"};
+  http.collectHeaders(headerKeys, 1);
+
+  String pingUrl = firestoreBaseUrl() + "/machines/" + machineDocId + "?key=" + FIREBASE_API_KEY;
+  if (http.begin(client, pingUrl)) {
+    int code = http.GET();
+    if (code == 200 || code == 404) {
+      isFirebaseOnline = true;
+      netDiagCode = "OK";
+      String srvDate = http.header("Date");
+      if (srvDate.length() > 0) syncClockFromHttpHeader(srvDate);
+    } else {
+      isFirebaseOnline = false;
+      http.end();
+      return;
+    }
+    http.end();
+  }
+
+  String nowDate, nowTime;
+  uint64_t nowEpochMs = 0;
+  getPakistanDateTime(nowDate, nowTime, nowEpochMs);
+
+  JsonDocument remainingDoc;
+  JsonArray remainingArr = remainingDoc.to<JsonArray>();
+
+  int idx = 0;
+  for (JsonObject rec : usageDoc.as<JsonArray>()) {
+    if (sessionActive) {
+      remainingArr.add(rec);
+      continue;
+    }
+
+    String phoneStr = String((const char*)(rec["phone"] | ""));
+    String dateStr  = String((const char*)(rec["date"] | ""));
+    String timeStr  = String((const char*)(rec["time"] | ""));
+    uint64_t tsMs   = rec["timestampMs"] | 0ULL;
+
+    if (dateStr.length() < 8 || dateStr.startsWith("--")) dateStr = nowDate;
+    if (timeStr.length() < 8 || timeStr.startsWith("--")) timeStr = nowTime;
+    if (tsMs < 1700000000000ULL && nowEpochMs > 1700000000000ULL) {
+      tsMs = nowEpochMs + (uint64_t)(idx * 1000ULL);
+    }
+    idx++;
+
+    float litVal      = rec["liters"] | 0.0f;
+    uint32_t plsVal   = rec["pulses"] | 0;
+    float amtVal      = rec["amount"] | 0.0f;
+    float rateVal     = rec["ratePerLiter"] | pricePerLiter;
+    String nameStr    = String((const char*)(rec["name"] | ""));
+    String mNumStr    = String((const char*)(rec["machineNumber"] | machineNumber.c_str()));
+
+    String url = firestoreBaseUrl() + "/usageHistory?key=" + FIREBASE_API_KEY;
+    bool sentOk = false;
+
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      JsonDocument fbDoc;
+      JsonObject f = fbDoc["fields"].to<JsonObject>();
+
+      f["phone"]["stringValue"]         = phoneStr;
+      f["customerPhone"]["stringValue"] = phoneStr;
+      f["name"]["stringValue"]          = nameStr;
+      f["machineId"]["stringValue"]     = machineDocId;
+      f["machineNumber"]["stringValue"] = mNumStr;
+      f["liters"]["doubleValue"]        = litVal;
+      f["pulses"]["integerValue"]       = String(plsVal);
+      f["amount"]["doubleValue"]        = amtVal;
+      f["ratePerLiter"]["doubleValue"]  = rateVal;
+      f["date"]["stringValue"]          = dateStr;
+      f["time"]["stringValue"]          = timeStr;
+      f["timestampMs"]["integerValue"]  = String(tsMs);
+
+      String body;
+      serializeJson(fbDoc, body);
+      int code = http.POST(body);
+      if (code == 200 || code == 201) {
+        sentOk = true;
+      }
+      http.end();
+    }
+
+    if (sentOk && phoneStr.length() > 0 && !sessionActive) {
+      String commitUrl = firestoreBaseUrl() + ":commit?key=" + FIREBASE_API_KEY;
+      if (http.begin(client, commitUrl)) {
+        http.addHeader("Content-Type", "application/json");
+        JsonDocument commitDoc;
+        JsonObject writeObj = commitDoc["writes"].add<JsonObject>();
+        JsonObject transform = writeObj["transform"].to<JsonObject>();
+        transform["document"] = String("projects/") + FIREBASE_PROJECT_ID + "/databases/(default)/documents/customers/" + phoneStr;
+
+        JsonObject ft = transform["fieldTransforms"].add<JsonObject>();
+        ft["fieldPath"] = "history";
+        JsonObject elemVal = ft["appendMissingElements"]["values"].add<JsonObject>();
+        JsonObject mapFields = elemVal["mapValue"]["fields"].to<JsonObject>();
+
+        mapFields["type"]["stringValue"]          = "water";
+        mapFields["note"]["stringValue"]          = "Water Dispensed (" + String(litVal, 2) + " L) - M#" + mNumStr;
+        mapFields["machineId"]["stringValue"]     = machineDocId;
+        mapFields["machineNumber"]["stringValue"] = mNumStr;
+        mapFields["liters"]["doubleValue"]        = litVal;
+        mapFields["pulses"]["integerValue"]       = String(plsVal);
+        mapFields["amount"]["doubleValue"]        = amtVal;
+        mapFields["ratePerLiter"]["doubleValue"]  = rateVal;
+        mapFields["date"]["stringValue"]          = dateStr;
+        mapFields["time"]["stringValue"]          = timeStr;
+        mapFields["timestampMs"]["integerValue"]  = String(tsMs);
+
+        String commitBody;
+        serializeJson(commitDoc, commitBody);
+        http.POST(commitBody);
+        http.end();
+      }
+    }
+
+    if (!sentOk) {
+      remainingArr.add(rec);
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  File fuw = LittleFS.open("/pending_usage.json", "w");
+  serializeJson(remainingDoc, fuw);
+  fuw.close();
+  xSemaphoreGive(dataMutex);
+}
+
+void syncDirtyBalancesOnly() {
+  if (sessionActive || WiFi.status() != WL_CONNECTED) return;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  std::vector<CustomerRecord> snapshotCopy = customersCache;
+  xSemaphoreGive(dataMutex);
+
+  bool hasDirty = false;
+  for (size_t i = 0; i < snapshotCopy.size(); i++) {
+    if (snapshotCopy[i].dirty) { hasDirty = true; break; }
+  }
+  if (!hasDirty) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(3500);
+  HTTPClient http;
+  http.setTimeout(3500);
+  http.useHTTP10(true);
+
+  bool anyUpdated = false;
+  for (size_t i = 0; i < snapshotCopy.size(); i++) {
+    if (sessionActive) break;
+    if (snapshotCopy[i].dirty) {
+      String phone = snapshotCopy[i].rawPhone;
+      float bal = snapshotCopy[i].balance;
+      String patchUrl = firestoreBaseUrl() + "/customers/" + phone +
+                        "?updateMask.fieldPaths=balance&key=" + FIREBASE_API_KEY;
+      if (http.begin(client, patchUrl)) {
+        http.addHeader("Content-Type", "application/json");
+        JsonDocument body;
+        body["fields"]["balance"]["doubleValue"] = bal;
+        String jsonStr;
+        serializeJson(body, jsonStr);
+        int code = http.PATCH(jsonStr);
+        if (code == 200) {
+          isFirebaseOnline = true;
+          netDiagCode = "OK";
+          xSemaphoreTake(dataMutex, portMAX_DELAY);
+          for (auto& rec : customersCache) {
+            if (rec.rawPhone == phone) {
+              rec.dirty = false;
+              anyUpdated = true;
+              break;
+            }
+          }
+          xSemaphoreGive(dataMutex);
+        }
+        http.end();
+      }
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+
+  if (anyUpdated) {
+    xSemaphoreTake(dataMutex, portMAX_DELAY);
+    saveCustomersRamToDisk();
+    xSemaphoreGive(dataMutex);
+  }
+}
+
+void reportMachineOnlineStatusToFirebase(bool includeInitialDefaults) {
+  if (sessionActive || WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(3500);
+  HTTPClient http;
+  http.setTimeout(3500);
+  http.useHTTP10(true);
+
+  String nowDate, nowTime;
+  uint64_t nowEpochMs = 0;
+  getPakistanDateTime(nowDate, nowTime, nowEpochMs);
+
+  String patchUrl = firestoreBaseUrl() + "/machines/" + machineDocId +
+                    "?updateMask.fieldPaths=online" +
+                    "&updateMask.fieldPaths=status" +
+                    "&updateMask.fieldPaths=machineId" +
+                    "&updateMask.fieldPaths=offlineCustomersCount" +
+                    "&updateMask.fieldPaths=lastSeenMs" +
+                    "&updateMask.fieldPaths=lastSyncDate" +
+                    "&updateMask.fieldPaths=lastSyncTime";
+
+  if (includeInitialDefaults) {
+    patchUrl += "&updateMask.fieldPaths=machineNumber"
+                "&updateMask.fieldPaths=pricePerLiter"
+                "&updateMask.fieldPaths=pulsesPerLiter"
+                "&updateMask.fieldPaths=location";
+  }
+  patchUrl += "&key=" + String(FIREBASE_API_KEY);
+
+  if (http.begin(client, patchUrl)) {
+    http.addHeader("Content-Type", "application/json");
+    JsonDocument doc;
+    JsonObject f = doc["fields"].to<JsonObject>();
+    f["online"]["booleanValue"]                = true;
+    f["status"]["stringValue"]                 = "online";
+    f["machineId"]["stringValue"]              = machineDocId;
+    f["offlineCustomersCount"]["integerValue"] = String((int)savedCustomersCount);
+    if (nowEpochMs > 1700000000000ULL) {
+      f["lastSeenMs"]["integerValue"] = String(nowEpochMs);
+    } else {
+      f["lastSeenMs"]["integerValue"] = String((uint64_t)millis());
+    }
+    f["lastSyncDate"]["stringValue"] = nowDate;
+    f["lastSyncTime"]["stringValue"] = nowTime;
+
+    if (includeInitialDefaults) {
+      f["machineNumber"]["stringValue"]  = machineNumber;
+      f["pricePerLiter"]["doubleValue"]  = pricePerLiter;
+      f["pulsesPerLiter"]["doubleValue"] = pulsesPerLiter;
+      f["location"]["stringValue"]       = machineLocation;
+    }
+
+    String body;
+    serializeJson(doc, body);
+    int code = http.PATCH(body);
+    if (code == 200) {
+      isFirebaseOnline = true;
+    }
+    http.end();
+  }
+}
+
+void checkMachineSettings() {
+  if (sessionActive || WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(3500);
+  HTTPClient http;
+  http.setTimeout(3500);
+  http.useHTTP10(true);
+  const char* headerKeys[] = {"Date"};
+  http.collectHeaders(headerKeys, 1);
+
+  String mUrl = firestoreBaseUrl() + "/machines/" + machineDocId + "?key=" + FIREBASE_API_KEY;
+  if (http.begin(client, mUrl)) {
+    int code = http.GET();
+    if (code == 200) {
+      isFirebaseOnline = true;
+      netDiagCode = "OK";
+      String srvDate = http.header("Date");
+      if (srvDate.length() > 0) syncClockFromHttpHeader(srvDate);
+
+      String payload = http.getString();
+      JsonDocument doc;
+      if (!deserializeJson(doc, payload)) {
+        JsonObject f = doc["fields"];
+
+        float newRate   = extractFirestoreNumber(f["pricePerLiter"]);
+        float newPulses = extractFirestoreNumber(f["pulsesPerLiter"]);
+        if (newPulses <= 0.0f) {
+          newPulses = extractFirestoreNumber(f["pulses"]);
+        }
+
+        String loc     = extractFirestoreString(f["location"]);
+        String newMNum = extractFirestoreString(f["machineNumber"]);
+
+        bool changed = false;
+        if (newRate > 0.0f && newRate != pricePerLiter) {
+          pricePerLiter = newRate;
+          changed = true;
+        }
+        if (newPulses > 0.0f && newPulses != pulsesPerLiter) {
+          pulsesPerLiter = newPulses;
+          changed = true;
+        }
+        if (loc.length() > 0 && loc != machineLocation) {
+          machineLocation = loc;
+          changed = true;
+        }
+        if (newMNum.length() > 0 && newMNum != machineNumber) {
+          machineNumber = newMNum;
+          changed = true;
+        }
+
+        if (changed) {
+          xSemaphoreTake(dataMutex, portMAX_DELAY);
+          saveConfigToDisk();
+          xSemaphoreGive(dataMutex);
+        }
+      }
+    } else if (code == 404) {
+      isFirebaseOnline = true;
+      netDiagCode = "NEW";
+      reportMachineOnlineStatusToFirebase(true);
+    } else {
+      isFirebaseOnline = false;
+      netDiagCode = "H" + String(code);
+    }
+    http.end();
+  }
+}
+
+void downloadCustomersFromFirebase() {
+  if (sessionActive || WiFi.status() != WL_CONNECTED) return;
+
+  checkMachineSettings();
+  if (sessionActive) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(6000);
+  HTTPClient http;
+  http.setTimeout(6000);
+  http.useHTTP10(true);
+
+  std::vector<CustomerRecord> freshList;
+  String pageToken = "";
+  bool fetchComplete = true;
+
+  while (true) {
+    if (sessionActive) {
+      fetchComplete = false;
+      break;
+    }
+
+    String cUrl = firestoreBaseUrl() + "/customers?pageSize=300"
+                  "&mask.fieldPaths=phone&mask.fieldPaths=name"
+                  "&mask.fieldPaths=password&mask.fieldPaths=pin"
+                  "&mask.fieldPaths=balance&mask.fieldPaths=deleted"
+                  "&mask.fieldPaths=active&mask.fieldPaths=status"
+                  "&mask.fieldPaths=machineNumber"
+                  "&key=" + FIREBASE_API_KEY;
+    if (pageToken.length() > 0) {
+      cUrl += "&pageToken=" + pageToken;
+    }
+
+    if (!http.begin(client, cUrl)) {
+      fetchComplete = false;
+      break;
+    }
+
+    int code = http.GET();
+    if (code != 200) {
+      isFirebaseOnline = false;
+      netDiagCode = "C" + String(code);
+      http.end();
+      fetchComplete = false;
+      break;
+    }
+
+    isFirebaseOnline = true;
+    netDiagCode = "OK";
+    String payload = http.getString();
+    http.end();
+
+    JsonDocument doc;
+    DeserializationError jsonErr = deserializeJson(doc, payload);
+    if (jsonErr) {
+      netDiagCode = "JERR";
+      fetchComplete = false;
+      break;
+    }
+
+    JsonArray docs = doc["documents"];
+    for (JsonObject d : docs) {
+      JsonObject f = d["fields"];
+
+      bool isDeleted = f["deleted"]["booleanValue"] | false;
+      bool isActive  = f["active"].isNull() ? true : (f["active"]["booleanValue"] | true);
+      String statusStr = extractFirestoreString(f["status"]);
+      if (isDeleted || !isActive || statusStr.equalsIgnoreCase("deleted")) {
+        continue;
+      }
+
+      String phone = extractFirestoreString(f["phone"]);
+      String normPhone = normalizePhone(phone);
+      if (normPhone.length() < 10) continue;
+
+      String name = extractFirestoreString(f["name"]);
+      if (name.length() == 0) name = "Customer";
+      String pass = extractFirestoreString(f["password"]);
+      String pin  = extractFirestoreString(f["pin"]);
+      String mNum = extractFirestoreString(f["machineNumber"]);
+      pass.trim();
+      pin.trim();
+
+      float fbBal = extractFirestoreNumber(f["balance"]);
+
+      CustomerRecord rec;
+      rec.rawPhone   = phone;
+      rec.normPhone  = normPhone;
+      rec.name       = name;
+      rec.password   = pass;
+      rec.pin        = pin;
+      rec.machineNum = mNum;
+      rec.balance    = fbBal;
+      rec.dirty      = false;
+
+      xSemaphoreTake(dataMutex, portMAX_DELAY);
+      for (const auto& oldRec : customersCache) {
+        if (oldRec.normPhone == normPhone && oldRec.dirty) {
+          rec.balance = oldRec.balance;
+          rec.dirty   = true;
+          break;
+        }
+      }
+      xSemaphoreGive(dataMutex);
+
+      freshList.push_back(rec);
+    }
+
+    const char* nextTok = doc["nextPageToken"] | "";
+    if (strlen(nextTok) > 0) {
+      pageToken = String(nextTok);
+    } else {
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  if (fetchComplete && !sessionActive) {
+    xSemaphoreTake(dataMutex, portMAX_DELAY);
+    customersCache.clear();
+    customersCache = freshList;
+    savedCustomersCount = customersCache.size();
+    saveCustomersRamToDisk();
+    xSemaphoreGive(dataMutex);
+  }
+
+  reportMachineOnlineStatusToFirebase(false);
+}
+
+void firebaseSyncTask(void* param) {
+  unsigned long lastUploadMs     = 0;
+  unsigned long lastDownloadMs   = 0;
+  unsigned long lastWifiRetryMs  = 0;
+  bool bootSyncDone              = false;
+
+  vTaskDelay(pdMS_TO_TICKS(1000));
+
+  for (;;) {
+    unsigned long now = millis();
+
+    if (sessionActive) {
+      vTaskDelay(pdMS_TO_TICKS(300));
+      continue;
+    }
+
+    if (!bootSyncDone || forceManualSyncNow) {
+      syncInProgress = true;
+      netDiagCode = "SYNCING";
+
+      if (WiFi.status() != WL_CONNECTED) {
+        WiFi.disconnect(true);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(STA_SSID, STA_PASS);
+        unsigned long wStart = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - wStart < 15000) {
+          vTaskDelay(pdMS_TO_TICKS(250));
+        }
+      }
+
+      if (WiFi.status() == WL_CONNECTED) {
+        bootSyncDone = true;
+        pushPendingUsageToFirebase();
+        syncDirtyBalancesOnly();
+        downloadCustomersFromFirebase();
+        lastUploadMs = millis();
+        lastDownloadMs = millis();
+      } else {
+        isFirebaseOnline = false;
+        netDiagCode = "NO_WIFI";
+      }
+
+      forceManualSyncNow = false;
+      syncInProgress = false;
+      vTaskDelay(pdMS_TO_TICKS(300));
+      continue;
+    }
+
+    if (WiFi.status() != WL_CONNECTED) {
+      isFirebaseOnline = false;
+      netDiagCode = "NO_WIFI";
+      if (now - lastWifiRetryMs >= 20000UL) {
+        lastWifiRetryMs = now;
+        WiFi.begin(STA_SSID, STA_PASS);
+      }
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    if (now - lastUploadMs >= UPLOAD_DATA_INTERVAL_MS) {
+      syncInProgress = true;
+      pushPendingUsageToFirebase();
+      syncDirtyBalancesOnly();
+      reportMachineOnlineStatusToFirebase(false);
+      lastUploadMs = millis();
+      syncInProgress = false;
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    if (now - lastDownloadMs >= DOWNLOAD_DATA_INTERVAL_MS) {
+      syncInProgress = true;
+      downloadCustomersFromFirebase();
+      lastDownloadMs = millis();
+      syncInProgress = false;
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
+}
+
+void setup() {
+  pinMode(PIN_RELAY, OUTPUT);
+  setRelay(false);
+
+  Serial.begin(115200);
+  Serial.setTimeout(10);
+  dataMutex = xSemaphoreCreateMutex();
+
+  setenv("TZ", "PKT-5", 1);
+  tzset();
+
+  pinMode(PIN_FLOW_SENSOR, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_FLOW_SENSOR), flowPulseISR, RISING);
+
+  pinMode(PIN_LIMIT_SWITCH, INPUT_PULLUP);
+
+  // پرانے کوڈ کی طرح پاور آن ہوتے ہی WiFi کو پکا جوڑیں
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+
+  String mac = WiFi.macAddress();
+  mac.replace(":", "");
+  machineDocId = "MAC_" + mac;
+
+  initStorage();
+
+  WiFi.begin(STA_SSID, STA_PASS);
+  unsigned long wifiWait = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiWait < 5000) {
+    delay(200);
+  }
+
+  xTaskCreatePinnedToCore(
+    firebaseSyncTask,
+    "FirebaseSync",
+    16384,
+    NULL,
+    1,
+    NULL,
+    0
+  );
+}
+
+void loop() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n') {
+      processUsbCommand(serialBuffer);
+      serialBuffer = "";
+    } else if (c != '\r') {
+      serialBuffer += c;
+      if (serialBuffer.length() > 1024) serialBuffer = "";
+    }
+  }
+
+  if (sessionActive) {
+    uint32_t currentPulses = getSafePulseCount();
+    uint32_t deltaPulses = currentPulses - sessionStartPulses;
+
+    if (targetPulses > 0 && deltaPulses >= targetPulses) {
+      setRelay(false);
+      dispensingNow   = false;
+      sessionLiters   = targetLiters;
+      sessionCost     = round(sessionLiters * pricePerLiter * 100.0) / 100.0;
+      if (sessionCost > activeStartBal) sessionCost = activeStartBal;
+      activeCurrentBal = activeStartBal - sessionCost;
+      if (activeCurrentBal < 0.0) activeCurrentBal = 0.0;
+      finishAndCloseSession();
+      sendUsbStatus();
+    } else {
+      sessionLiters = (pulsesPerLiter > 0) ? ((float)deltaPulses / pulsesPerLiter) : 0.0f;
+      sessionCost   = sessionLiters * pricePerLiter;
+      activeCurrentBal = activeStartBal - sessionCost;
+
+      if (activeCurrentBal <= 0.01) {
+        activeCurrentBal = 0.0;
+        sessionCost      = activeStartBal;
+        sessionLiters    = (pricePerLiter > 0) ? (activeStartBal / pricePerLiter) : sessionLiters;
+        finishAndCloseSession();
+        sendUsbStatus();
+      } else if (sessionPaused) {
+        setRelay(false);
+        dispensingNow = false;
+        if (millis() - lastSessionActivityMs > SESSION_TIMEOUT_MS) {
+          finishAndCloseSession();
+          sendUsbStatus();
+        }
+      } else {
+        if (isBottlePlaced()) {
+          if (!dispensingNow) {
+            setRelay(true);
+            dispensingNow = true;
+          }
+          lastSessionActivityMs = millis();
+        } else {
+          if (dispensingNow) {
+            setRelay(false);
+            dispensingNow = false;
+          }
+          if (millis() - lastSessionActivityMs > SESSION_TIMEOUT_MS) {
+            finishAndCloseSession();
+            sendUsbStatus();
+          }
+        }
+      }
+    }
+  } else {
+    setRelay(false);
+    dispensingNow = false;
+  }
+
+  unsigned long pushInterval = sessionActive ? 150 : 350;
+  if (millis() - lastUsbStatusPushMs >= pushInterval) {
+    lastUsbStatusPushMs = millis();
+    sendUsbStatus();
+  }
+}
