@@ -1,0 +1,473 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecureBearSSL.h>
+#include <EEPROM.h>
+
+const char* WIFI_SSID = "AAS PET BOTTLE";
+const char* WIFI_PASSWORD = "Asghar@1585";
+const char* FIREBASE_URL = "https://natural1-pure-life-default-rtdb.firebaseio.com";
+
+// Exact Hardware Pin Mapping (Do not change wires)
+const int mainSensorPin    = 4;   // D2 -> Main Flow Sensor
+const int liter19SensorPin = 14;  // D5 -> 19 Liter Flow Sensor
+const int washingSensorPin = 12;  // D6 -> Washing Flow Sensor
+
+unsigned long mainPulses    = 0;
+unsigned long liter19Pulses = 0;
+unsigned long washingPulses = 0;
+
+// Fast & Accurate Debounce States (No missed pulses at high water flow)
+uint8_t mainLastStable    = HIGH;
+uint8_t liter19LastStable = HIGH;
+uint8_t washingLastStable = HIGH;
+
+unsigned long mainLowStartMicros    = 0;
+unsigned long liter19LowStartMicros = 0;
+unsigned long washingLowStartMicros = 0;
+
+unsigned long mainLastPulseMicros    = 0;
+unsigned long liter19LastPulseMicros = 0;
+unsigned long washingLastPulseMicros = 0;
+
+// 350us filter blocks electrical spikes while counting 100% of fast water flow pulses
+const unsigned long MIN_VALID_LOW_US = 350;
+const unsigned long MIN_PULSE_GAP_US = 800;
+
+// Smart Security Window + Post-Stop Backpressure Lock
+unsigned long mainWindowPulses    = 0;
+unsigned long liter19WindowPulses = 0;
+unsigned long washingWindowPulses = 0;
+unsigned long lastSecurityCheckMs = 0;
+
+int lockedChannel                 = 0; // 0=Idle, 2=19L, 3=Washing
+unsigned long channelLockHoldMs   = 0;
+
+unsigned long lastSavedMain    = 0;
+unsigned long lastSavedLiter19 = 0;
+unsigned long lastSavedWashing = 0;
+
+unsigned long lastSaveTime      = 0;
+unsigned long lastSyncTime      = 0;
+unsigned long lastUsbStreamTime = 0;
+uint8_t firstBootSyncDone       = 0;
+
+const unsigned long SYNC_INTERVAL_MS = 10800000UL;
+
+float mainPPL      = 450.0;
+float liter19PPL   = 450.0;
+float washingPPL   = 450.0;
+float ratePerLiter = 1.5;
+
+String serialCmdBuffer = "";
+
+struct StoredData {
+  uint32_t magic;
+  unsigned long pMain;
+  unsigned long p19L;
+  unsigned long pWash;
+  float pplMain;
+  float ppl19L;
+  float pplWash;
+  float rate;
+};
+
+void saveToEEPROM() {
+  StoredData data = {
+    0xABCD9922,
+    mainPulses,
+    liter19Pulses,
+    washingPulses,
+    mainPPL,
+    liter19PPL,
+    washingPPL,
+    ratePerLiter
+  };
+  EEPROM.put(0, data);
+  EEPROM.commit();
+  lastSavedMain    = mainPulses;
+  lastSavedLiter19 = liter19Pulses;
+  lastSavedWashing = washingPulses;
+}
+
+void loadFromEEPROM() {
+  StoredData data;
+  EEPROM.get(0, data);
+  if (data.magic == 0xABCD9922) {
+    mainPulses    = data.pMain;
+    liter19Pulses = data.p19L;
+    washingPulses = data.pWash;
+    if (data.pplMain > 5) mainPPL      = data.pplMain;
+    if (data.ppl19L  > 5) liter19PPL   = data.ppl19L;
+    if (data.pplWash > 5) washingPPL   = data.pplWash;
+    if (data.rate >= 0)   ratePerLiter = data.rate;
+  } else {
+    mainPulses    = 0;
+    liter19Pulses = 0;
+    washingPulses = 0;
+    saveToEEPROM();
+  }
+  lastSavedMain    = mainPulses;
+  lastSavedLiter19 = liter19Pulses;
+  lastSavedWashing = washingPulses;
+}
+
+void scanFlowSensorsFastAndSecure() {
+  unsigned long nowUs = micros();
+
+  // 1. Main Flow Sensor (D2)
+  if (digitalRead(mainSensorPin) == LOW) {
+    if (mainLowStartMicros == 0) {
+      mainLowStartMicros = nowUs;
+    } else if (mainLastStable == HIGH && (nowUs - mainLowStartMicros >= MIN_VALID_LOW_US)) {
+      if (nowUs - mainLastPulseMicros >= MIN_PULSE_GAP_US) {
+        mainWindowPulses++;
+        mainLastPulseMicros = nowUs;
+      }
+      mainLastStable = LOW;
+    }
+  } else {
+    mainLowStartMicros = 0;
+    mainLastStable = HIGH;
+  }
+
+  // 2. 19 Liter Flow Sensor (D5)
+  if (digitalRead(liter19SensorPin) == LOW) {
+    if (liter19LowStartMicros == 0) {
+      liter19LowStartMicros = nowUs;
+    } else if (liter19LastStable == HIGH && (nowUs - liter19LowStartMicros >= MIN_VALID_LOW_US)) {
+      if (nowUs - liter19LastPulseMicros >= MIN_PULSE_GAP_US) {
+        liter19WindowPulses++;
+        liter19LastPulseMicros = nowUs;
+      }
+      liter19LastStable = LOW;
+    }
+  } else {
+    liter19LowStartMicros = 0;
+    liter19LastStable = HIGH;
+  }
+
+  // 3. Washing Flow Sensor (D6)
+  if (digitalRead(washingSensorPin) == LOW) {
+    if (washingLowStartMicros == 0) {
+      washingLowStartMicros = nowUs;
+    } else if (washingLastStable == HIGH && (nowUs - washingLowStartMicros >= MIN_VALID_LOW_US)) {
+      if (nowUs - washingLastPulseMicros >= MIN_PULSE_GAP_US) {
+        washingWindowPulses++;
+        washingLastPulseMicros = nowUs;
+      }
+      washingLastStable = LOW;
+    }
+  } else {
+    washingLowStartMicros = 0;
+    washingLastStable = HIGH;
+  }
+
+  // Evaluate every 300ms for instant live display & strict valve isolation
+  unsigned long nowMs = millis();
+  if (nowMs - lastSecurityCheckMs >= 300) {
+    lastSecurityCheckMs = nowMs;
+
+    // Ignore tiny 1-2 pulse static creep in 300ms, count 100% of real flow (>= 3 pulses/300ms)
+    unsigned long validMain = (mainWindowPulses >= 3) ? mainWindowPulses : 0;
+    unsigned long valid19L  = (liter19WindowPulses >= 3) ? liter19WindowPulses : 0;
+    unsigned long validWash = (washingWindowPulses >= 3) ? washingWindowPulses : 0;
+
+    // Main sensor counts full pulses independently
+    if (validMain > 0) {
+      mainPulses += validMain;
+    }
+
+    // Hold lock for 2.0 seconds after valve closes to block backpressure surge
+    if (lockedChannel != 0 && (nowMs - channelLockHoldMs >= 2000)) {
+      lockedChannel = 0;
+    }
+
+    if (lockedChannel == 3) {
+      // Locked onto Washing: count 100% of Washing pulses, block 19L creep
+      if (validWash > 0) {
+        washingPulses += validWash;
+        channelLockHoldMs = nowMs;
+      }
+    } else if (lockedChannel == 2) {
+      // Locked onto 19L: count 100% of 19L pulses, block Washing creep
+      if (valid19L > 0) {
+        liter19Pulses += valid19L;
+        channelLockHoldMs = nowMs;
+      }
+    } else {
+      // Idle: lock onto whichever valve opens strongly
+      if (valid19L > 0 || validWash > 0) {
+        if (valid19L >= validWash) {
+          lockedChannel = 2;
+          liter19Pulses += valid19L;
+        } else {
+          lockedChannel = 3;
+          washingPulses += validWash;
+        }
+        channelLockHoldMs = nowMs;
+      }
+    }
+
+    mainWindowPulses    = 0;
+    liter19WindowPulses = 0;
+    washingWindowPulses = 0;
+  }
+}
+
+void sendUsbLiveFrame() {
+  float mLiters     = (float)mainPulses / mainPPL;
+  float l19Liters   = (float)liter19Pulses / liter19PPL;
+  float wLiters     = (float)washingPulses / washingPPL;
+  float totalLiters = mLiters + l19Liters + wLiters;
+  float totalAmount = (mLiters + l19Liters) * ratePerLiter;
+
+  Serial.print("{\"type\":\"LIVE\",");
+  Serial.print("\"mP\":");     Serial.print(mainPulses);      Serial.print(",");
+  Serial.print("\"mL\":");     Serial.print(mLiters, 2);      Serial.print(",");
+  Serial.print("\"mPPL\":");   Serial.print(mainPPL, 1);      Serial.print(",");
+  Serial.print("\"l19P\":");   Serial.print(liter19Pulses);   Serial.print(",");
+  Serial.print("\"l19L\":");   Serial.print(l19Liters, 2);    Serial.print(",");
+  Serial.print("\"l19PPL\":"); Serial.print(liter19PPL, 1);   Serial.print(",");
+  Serial.print("\"wP\":");     Serial.print(washingPulses);   Serial.print(",");
+  Serial.print("\"wL\":");     Serial.print(wLiters, 2);      Serial.print(",");
+  Serial.print("\"wPPL\":");   Serial.print(washingPPL, 1);   Serial.print(",");
+  Serial.print("\"totL\":");   Serial.print(totalLiters, 2);  Serial.print(",");
+  Serial.print("\"totA\":");   Serial.print(totalAmount, 2);  Serial.print(",");
+  Serial.print("\"rate\":");   Serial.print(ratePerLiter, 2); Serial.print(",");
+  Serial.print("\"wifi\":");   Serial.print(WiFi.status() == WL_CONNECTED ? 1 : 0);
+  Serial.println("}");
+}
+
+float parseJsonFloat(const String& json, const String& key, float fallback) {
+  String searchKey = "\"" + key + "\":";
+  int idx = json.indexOf(searchKey);
+  if (idx == -1) return fallback;
+  String sub = json.substring(idx + searchKey.length());
+  sub.trim();
+  if (sub.startsWith("\"")) sub = sub.substring(1);
+  return sub.toFloat();
+}
+
+bool parseJsonBool(const String& json, const String& key) {
+  String searchKey = "\"" + key + "\":";
+  int idx = json.indexOf(searchKey);
+  if (idx == -1) return false;
+  String sub = json.substring(idx + searchKey.length());
+  sub.trim();
+  return sub.startsWith("true");
+}
+
+String firebaseGet(String path) {
+  std::unique_ptr<BearSSL::WiFiClientSecure> client(new BearSSL::WiFiClientSecure);
+  client->setInsecure();
+  HTTPClient https;
+  https.setTimeout(5000);
+  String url = String(FIREBASE_URL) + path + ".json";
+  String payload = "";
+  if (https.begin(*client, url)) {
+    int httpCode = https.GET();
+    if (httpCode == HTTP_CODE_OK) {
+      payload = https.getString();
+    }
+    https.end();
+  }
+  return payload;
+}
+
+void firebasePatch(String path, String jsonPayload) {
+  std::unique_ptr<BearSSL::WiFiClientSecure> client(new BearSSL::WiFiClientSecure);
+  client->setInsecure();
+  HTTPClient https;
+  https.setTimeout(5000);
+  String url = String(FIREBASE_URL) + path + ".json";
+  if (https.begin(*client, url)) {
+    https.addHeader("Content-Type", "application/json");
+    https.PATCH(jsonPayload);
+    https.end();
+  }
+}
+
+void performBackgroundSync() {
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+    return;
+  }
+
+  String resetRes = firebaseGet("/waterSystem/reset");
+  if (resetRes.length() > 4) {
+    bool resetAll  = parseJsonBool(resetRes, "all");
+    bool resetMain = parseJsonBool(resetRes, "main");
+    bool reset19L  = parseJsonBool(resetRes, "liter19");
+    bool resetWash = parseJsonBool(resetRes, "washing");
+
+    if (resetAll || resetMain || reset19L || resetWash) {
+      if (resetAll || resetMain) mainPulses = 0;
+      if (resetAll || reset19L)  liter19Pulses = 0;
+      if (resetAll || resetWash) washingPulses = 0;
+      saveToEEPROM();
+      sendUsbLiveFrame();
+      firebasePatch("/waterSystem/reset", "{\"all\":false,\"main\":false,\"liter19\":false,\"washing\":false}");
+    }
+  }
+
+  String settingsRes = firebaseGet("/waterSystem/settings");
+  if (settingsRes.length() > 5) {
+    bool changed = false;
+
+    float webMainPPL = parseJsonFloat(settingsRes, "mainPPL", mainPPL);
+    if (webMainPPL > 5 && webMainPPL != mainPPL) {
+      mainPPL = webMainPPL;
+      changed = true;
+    }
+
+    float web19LPPL = parseJsonFloat(settingsRes, "liter19PPL", liter19PPL);
+    if (web19LPPL > 5 && web19LPPL != liter19PPL) {
+      liter19PPL = web19LPPL;
+      changed = true;
+    }
+
+    float webWashPPL = parseJsonFloat(settingsRes, "washingPPL", washingPPL);
+    if (webWashPPL > 5 && webWashPPL != washingPPL) {
+      washingPPL = webWashPPL;
+      changed = true;
+    }
+
+    float webRate = parseJsonFloat(settingsRes, "ratePerLiter", ratePerLiter);
+    if (webRate >= 0 && webRate != ratePerLiter) {
+      ratePerLiter = webRate;
+      changed = true;
+    }
+
+    if (changed) {
+      saveToEEPROM();
+      sendUsbLiveFrame();
+    }
+  }
+
+  float mLiters     = (float)mainPulses / mainPPL;
+  float l19Liters   = (float)liter19Pulses / liter19PPL;
+  float wLiters     = (float)washingPulses / washingPPL;
+  float totalLiters = mLiters + l19Liters + wLiters;
+  float totalAmount = (mLiters + l19Liters) * ratePerLiter;
+
+  String liveJson = "{";
+  liveJson += "\"main\":{\"pulses\":" + String(mainPulses) + ",\"liters\":" + String(mLiters, 2) + ",\"ppl\":" + String(mainPPL, 1) + "},";
+  liveJson += "\"liter19\":{\"pulses\":" + String(liter19Pulses) + ",\"liters\":" + String(l19Liters, 2) + ",\"ppl\":" + String(liter19PPL, 1) + "},";
+  liveJson += "\"washing\":{\"pulses\":" + String(washingPulses) + ",\"liters\":" + String(wLiters, 2) + ",\"ppl\":" + String(washingPPL, 1) + "},";
+  liveJson += "\"totalLiters\":" + String(totalLiters, 2) + ",";
+  liveJson += "\"totalAmount\":" + String(totalAmount, 2) + ",";
+  liveJson += "\"ratePerLiter\":" + String(ratePerLiter, 2) + ",";
+  liveJson += "\"uptimeMs\":" + String(millis());
+  liveJson += "}";
+
+  firebasePatch("/waterSystem/live", liveJson);
+}
+
+void processUsbCommand(String cmd) {
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  if (cmd == "RESET_ALL") {
+    mainPulses = 0;
+    liter19Pulses = 0;
+    washingPulses = 0;
+    saveToEEPROM();
+    sendUsbLiveFrame();
+  } else if (cmd == "RESET_MAIN") {
+    mainPulses = 0;
+    saveToEEPROM();
+    sendUsbLiveFrame();
+  } else if (cmd == "RESET_19L") {
+    liter19Pulses = 0;
+    saveToEEPROM();
+    sendUsbLiveFrame();
+  } else if (cmd == "RESET_WASH") {
+    washingPulses = 0;
+    saveToEEPROM();
+    sendUsbLiveFrame();
+  } else if (cmd.startsWith("SET:")) {
+    String payload = cmd.substring(4);
+    int c1 = payload.indexOf(',');
+    int c2 = payload.indexOf(',', c1 + 1);
+    int c3 = payload.indexOf(',', c2 + 1);
+    if (c1 > 0 && c2 > c1 && c3 > c2) {
+      float p1 = payload.substring(0, c1).toFloat();
+      float p2 = payload.substring(c1 + 1, c2).toFloat();
+      float p3 = payload.substring(c2 + 1, c3).toFloat();
+      float rt = payload.substring(c3 + 1).toFloat();
+      if (p1 > 5) mainPPL = p1;
+      if (p2 > 5) liter19PPL = p2;
+      if (p3 > 5) washingPPL = p3;
+      if (rt >= 0) ratePerLiter = rt;
+      saveToEEPROM();
+      sendUsbLiveFrame();
+    }
+  } else if (cmd == "SYNC_NOW") {
+    performBackgroundSync();
+  }
+}
+
+void readUsbSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (serialCmdBuffer.length() > 0) {
+        processUsbCommand(serialCmdBuffer);
+        serialCmdBuffer = "";
+      }
+    } else {
+      if (serialCmdBuffer.length() < 120) {
+        serialCmdBuffer += c;
+      }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  EEPROM.begin(512);
+  loadFromEEPROM();
+
+  pinMode(mainSensorPin, INPUT_PULLUP);
+  pinMode(liter19SensorPin, INPUT_PULLUP);
+  pinMode(washingSensorPin, INPUT_PULLUP);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  delay(200);
+  sendUsbLiveFrame();
+}
+
+void loop() {
+  scanFlowSensorsFastAndSecure();
+
+  unsigned long currentMillis = millis();
+
+  readUsbSerial();
+
+  if (currentMillis - lastUsbStreamTime >= 400) {
+    lastUsbStreamTime = currentMillis;
+    sendUsbLiveFrame();
+  }
+
+  if ((mainPulses != lastSavedMain || liter19Pulses != lastSavedLiter19 || washingPulses != lastSavedWashing) &&
+      (currentMillis - lastSaveTime >= 5000)) {
+    lastSaveTime = currentMillis;
+    saveToEEPROM();
+  }
+
+  if (firstBootSyncDone == 0 && currentMillis >= 8000) {
+    firstBootSyncDone = 1;
+    lastSyncTime = currentMillis;
+    performBackgroundSync();
+  }
+
+  if (firstBootSyncDone == 1 && (currentMillis - lastSyncTime >= SYNC_INTERVAL_MS)) {
+    lastSyncTime = currentMillis;
+    performBackgroundSync();
+  }
+}
+        
