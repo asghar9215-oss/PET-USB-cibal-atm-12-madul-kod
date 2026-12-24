@@ -1,0 +1,671 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+
+// 1. گھر / لوکیشن کا وائی فائی (صرف 48 گھنٹے بعد بوتلوں کی تعداد فائر بیس میں بھیجنے کے لیے)
+const char* HOME_SSID = "AAS PET BOTTLE";
+const char* HOME_PASS = "Asghar@1585";
+
+// 2. مشین کا آف لائن وائی فائی (12 نوزلز کی سیٹنگ اور کنٹرول کے لیے - IP: 192.168.4.1)
+const char* AP_SSID = "Natural1 Pure Life";
+const char* AP_PASS = "Usman@9215";
+
+// 3. مشین آئی ڈی اور Firebase RTDB تفصیلات
+const String MACHINE_ID = "machine_01";
+const String DB_URL = "https://natural1-pure-life-default-rtdb.firebaseio.com";
+
+// 6 گھنٹے کا ٹائمر (ملی سیکنڈز میں)
+const unsigned long TRANSFER_INTERVAL_MS = 6UL * 3600UL * 1000UL;
+
+// بجلی جانے سے بچاؤ کے لیے Flash میں سیو کرنے کا وقفہ (60 سیکنڈ)
+const unsigned long FLASH_SAVE_INTERVAL_MS = 60000UL;
+
+// 4. ہارڈویئر پنز (ESP32-S3 میپنگ)
+#define PUSH_BTN_1_6_PIN 1      // پش بٹن 1: نوزلز 1 تا 6 کے لیے (GND پر LOW)
+#define PUSH_BTN_7_12_PIN 2     // پش بٹن 2: نوزلز 7 تا 12 کے لیے (GND پر LOW)
+
+const int VALVE_PINS[12] = {
+  4, 5, 6, 7, 8, 9,        // وال 1 تا وال 6
+  10, 11, 12, 13, 14, 15   // وال 7 تا وال 12
+};
+
+const int SENSOR_PINS[12] = {
+  17, 18, 21, 35, 36, 37,  // سینسر 1 تا سینسر 6
+  38, 39, 40, 41, 42, 47   // سینسر 7 تا سینسر 12
+};
+
+// شور روکنے کے ٹائمنگ فلٹرز
+const unsigned long NOZZLE_MIN_PULSE_US = 2500;
+const unsigned long BTN_DEBOUNCE_MS = 50;
+
+Preferences prefs;
+WebServer server(80);
+DNSServer dnsServer;
+const byte DNS_PORT = 53;
+
+// 12 نوزلز کا ڈیٹا
+volatile long nozzleActivePulses[12] = {0};
+volatile int nozzleTargetPulses[12] = {0};
+volatile int nozzleSelectedMl[12] = {500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500};
+volatile long nozzleBottles500[12] = {0};   // 500 ml بوتلیں
+volatile long nozzleBottles1500[12] = {0};  // 1500 ml بوتلیں
+volatile bool nozzleIsOn[12] = {false};
+volatile bool nozzleStopRequested[12] = {false};
+volatile unsigned long lastNozzlePulseMicros[12] = {0};
+
+int nozzlePulses500[12] = {225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225};
+int nozzlePulses1500[12] = {675, 675, 675, 675, 675, 675, 675, 675, 675, 675, 675, 675};
+
+// پش بٹن ڈی باؤنس اسٹیٹس
+bool lastBtn1Reading = HIGH, stableBtn1 = HIGH;
+unsigned long btn1ChangeMs = 0;
+
+bool lastBtn2Reading = HIGH, stableBtn2 = HIGH;
+unsigned long btn2ChangeMs = 0;
+
+unsigned long lastWifiRetryMs = 0;
+unsigned long lastFlashSaveMs = 0;
+unsigned long transferWindowStartMs = 0;
+
+long lastSaved500[12] = {0};
+long lastSaved1500[12] = {0};
+int lastSavedP500[12] = {0};
+int lastSavedP1500[12] = {0};
+bool flashDirty = false;
+
+portMUX_TYPE counterMux = portMUX_INITIALIZER_UNLOCKED;
+
+void applyValveHardware(int idx, bool turnOn) {
+  if (idx < 0 || idx >= 12) return;
+  nozzleIsOn[idx] = turnOn;
+  digitalWrite(VALVE_PINS[idx], turnOn ? LOW : HIGH);
+}
+
+void setValveState(int idx, bool turnOn) {
+  if (idx < 0 || idx >= 12) return;
+  nozzleStopRequested[idx] = false;
+
+  if (turnOn) {
+    int target = (nozzleSelectedMl[idx] == 1500) ? nozzlePulses1500[idx] : nozzlePulses500[idx];
+    if (target <= 0) target = 225;
+    nozzleTargetPulses[idx] = target;
+    nozzleActivePulses[idx] = 0;
+    applyValveHardware(idx, true);
+  } else {
+    nozzleActivePulses[idx] = 0;
+    applyValveHardware(idx, false);
+  }
+}
+
+void IRAM_ATTR handleNozzlePulse(int idx) {
+  unsigned long nowUs = micros();
+  if ((nowUs - lastNozzlePulseMicros[idx]) < NOZZLE_MIN_PULSE_US) return;
+  if (digitalRead(SENSOR_PINS[idx]) != LOW) return;
+
+  lastNozzlePulseMicros[idx] = nowUs;
+
+  if (nozzleIsOn[idx] && !nozzleStopRequested[idx]) {
+    nozzleActivePulses[idx]++;
+    if (nozzleTargetPulses[idx] > 0 && nozzleActivePulses[idx] >= nozzleTargetPulses[idx]) {
+      nozzleStopRequested[idx] = true;
+      nozzleIsOn[idx] = false;
+      digitalWrite(VALVE_PINS[idx], HIGH);
+    }
+  }
+}
+
+void IRAM_ATTR nzISR0()  { handleNozzlePulse(0); }
+void IRAM_ATTR nzISR1()  { handleNozzlePulse(1); }
+void IRAM_ATTR nzISR2()  { handleNozzlePulse(2); }
+void IRAM_ATTR nzISR3()  { handleNozzlePulse(3); }
+void IRAM_ATTR nzISR4()  { handleNozzlePulse(4); }
+void IRAM_ATTR nzISR5()  { handleNozzlePulse(5); }
+void IRAM_ATTR nzISR6()  { handleNozzlePulse(6); }
+void IRAM_ATTR nzISR7()  { handleNozzlePulse(7); }
+void IRAM_ATTR nzISR8()  { handleNozzlePulse(8); }
+void IRAM_ATTR nzISR9()  { handleNozzlePulse(9); }
+void IRAM_ATTR nzISR10() { handleNozzlePulse(10); }
+void IRAM_ATTR nzISR11() { handleNozzlePulse(11); }
+
+void processCompletedNozzles() {
+  for (int i = 0; i < 12; i++) {
+    if (nozzleStopRequested[i]) {
+      nozzleStopRequested[i] = false;
+      digitalWrite(VALVE_PINS[i], HIGH);
+      nozzleIsOn[i] = false;
+      nozzleActivePulses[i] = 0;
+      portENTER_CRITICAL(&counterMux);
+      if (nozzleSelectedMl[i] == 1500) nozzleBottles1500[i]++;
+      else nozzleBottles500[i]++;
+      flashDirty = true;
+      portEXIT_CRITICAL(&counterMux);
+    }
+  }
+}
+
+void triggerGroupPushButton(int startIdx, int endIdx) {
+  for (int i = startIdx; i <= endIdx && i < 12; i++) {
+    setValveState(i, true);
+  }
+}
+
+void updatePushButtons() {
+  unsigned long nowMs = millis();
+
+  bool r1 = digitalRead(PUSH_BTN_1_6_PIN);
+  if (r1 != lastBtn1Reading) {
+    lastBtn1Reading = r1;
+    btn1ChangeMs = nowMs;
+  } else if ((nowMs - btn1ChangeMs) >= BTN_DEBOUNCE_MS) {
+    if (stableBtn1 != lastBtn1Reading) {
+      stableBtn1 = lastBtn1Reading;
+      if (stableBtn1 == LOW) {
+        triggerGroupPushButton(0, 5);
+      }
+    }
+  }
+
+  bool r2 = digitalRead(PUSH_BTN_7_12_PIN);
+  if (r2 != lastBtn2Reading) {
+    lastBtn2Reading = r2;
+    btn2ChangeMs = nowMs;
+  } else if ((nowMs - btn2ChangeMs) >= BTN_DEBOUNCE_MS) {
+    if (stableBtn2 != lastBtn2Reading) {
+      stableBtn2 = lastBtn2Reading;
+      if (stableBtn2 == LOW) {
+        triggerGroupPushButton(6, 11);
+      }
+    }
+  }
+}
+
+// بجلی جانے سے بچاؤ کے لیے Flash سے ڈیٹا لوڈ کرنا
+void loadSavedDataFromFlash() {
+  prefs.begin("afuma_48h", true);
+  for (int i = 0; i < 12; i++) {
+    String k = "n" + String(i + 1);
+    long b5 = prefs.getLong((k + "_b5").c_str(), 0);
+    long b15 = prefs.getLong((k + "_b15").c_str(), 0);
+    int p5 = prefs.getInt((k + "_p5").c_str(), 225);
+    int p15 = prefs.getInt((k + "_p15").c_str(), 675);
+    int ml = prefs.getInt((k + "_ml").c_str(), 500);
+
+    nozzleBottles500[i] = (b5 >= 0) ? b5 : 0;
+    nozzleBottles1500[i] = (b15 >= 0) ? b15 : 0;
+    nozzlePulses500[i] = (p5 > 0) ? p5 : 225;
+    nozzlePulses1500[i] = (p15 > 0) ? p15 : 675;
+    nozzleSelectedMl[i] = (ml == 1500) ? 1500 : 500;
+    nozzleTargetPulses[i] = (nozzleSelectedMl[i] == 1500) ? nozzlePulses1500[i] : nozzlePulses500[i];
+
+    lastSaved500[i] = nozzleBottles500[i];
+    lastSaved1500[i] = nozzleBottles1500[i];
+    lastSavedP500[i] = nozzlePulses500[i];
+    lastSavedP1500[i] = nozzlePulses1500[i];
+  }
+  prefs.end();
+}
+
+void writeFlashData(bool forceSave) {
+  long snap500[12];
+  long snap1500[12];
+  bool changed = false;
+
+  portENTER_CRITICAL(&counterMux);
+  for (int i = 0; i < 12; i++) {
+    snap500[i] = nozzleBottles500[i];
+    snap1500[i] = nozzleBottles1500[i];
+    if (snap500[i] != lastSaved500[i] ||
+        snap1500[i] != lastSaved1500[i] ||
+        nozzlePulses500[i] != lastSavedP500[i] ||
+        nozzlePulses1500[i] != lastSavedP1500[i]) {
+      changed = true;
+    }
+  }
+  flashDirty = false;
+  portEXIT_CRITICAL(&counterMux);
+
+  if (!forceSave && !changed) return;
+
+  prefs.begin("afuma_48h", false);
+  for (int i = 0; i < 12; i++) {
+    String k = "n" + String(i + 1);
+    if (snap500[i] != lastSaved500[i] || forceSave) {
+      prefs.putLong((k + "_b5").c_str(), snap500[i]);
+      lastSaved500[i] = snap500[i];
+    }
+    if (snap1500[i] != lastSaved1500[i] || forceSave) {
+      prefs.putLong((k + "_b15").c_str(), snap1500[i]);
+      lastSaved1500[i] = snap1500[i];
+    }
+    if (nozzlePulses500[i] != lastSavedP500[i] || forceSave) {
+      prefs.putInt((k + "_p5").c_str(), nozzlePulses500[i]);
+      lastSavedP500[i] = nozzlePulses500[i];
+    }
+    if (nozzlePulses1500[i] != lastSavedP1500[i] || forceSave) {
+      prefs.putInt((k + "_p15").c_str(), nozzlePulses1500[i]);
+      lastSavedP1500[i] = nozzlePulses1500[i];
+    }
+    prefs.putInt((k + "_ml").c_str(), nozzleSelectedMl[i]);
+  }
+  prefs.end();
+}
+
+void saveBottlesToFlash() {
+  writeFlashData(false);
+}
+
+void forceSaveBottlesToFlash() {
+  writeFlashData(true);
+}
+
+// 48 گھنٹے بعد فائر بیس میں ٹرانسفر اور کامیابی پر ماڈول میں زیرو کرنا
+bool transfer48hBottlesToFirebase() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  long batch500[12] = {0};
+  long batch1500[12] = {0};
+  long total500 = 0;
+  long total1500 = 0;
+
+  portENTER_CRITICAL(&counterMux);
+  for (int i = 0; i < 12; i++) {
+    batch500[i] = nozzleBottles500[i];
+    batch1500[i] = nozzleBottles1500[i];
+    total500 += batch500[i];
+    total1500 += batch1500[i];
+  }
+  portEXIT_CRITICAL(&counterMux);
+
+  if (total500 == 0 && total1500 == 0) return true;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(3000);
+
+  long existing500 = 0;
+  long existing1500 = 0;
+  String basePath = DB_URL + "/afuma_water/" + MACHINE_ID + "/bottles_48h_log.json";
+
+  HTTPClient getHttp;
+  getHttp.setTimeout(3000);
+  getHttp.begin(client, basePath);
+  int getCode = getHttp.GET();
+  if (getCode == 200) {
+    String body = getHttp.getString();
+    JsonDocument doc;
+    if (deserializeJson(doc, body) == DeserializationError::Ok) {
+      if (doc["total_500ml"].is<long>()) existing500 = doc["total_500ml"].as<long>();
+      if (doc["total_1500ml"].is<long>()) existing1500 = doc["total_1500ml"].as<long>();
+    }
+  }
+  getHttp.end();
+
+  long updated500 = existing500 + total500;
+  long updated1500 = existing1500 + total1500;
+
+  HTTPClient patchHttp;
+  patchHttp.setTimeout(3000);
+  patchHttp.begin(client, basePath);
+  patchHttp.addHeader("Content-Type", "application/json");
+  String payload = "{\"total_500ml\":" + String(updated500) +
+                   ",\"total_1500ml\":" + String(updated1500) +
+                   ",\"transferred_500ml\":" + String(total500) +
+                   ",\"transferred_1500ml\":" + String(total1500) + "}";
+  int patchCode = patchHttp.PATCH(payload);
+  patchHttp.end();
+
+  if (patchCode == 200 || patchCode == 204) {
+    portENTER_CRITICAL(&counterMux);
+    for (int i = 0; i < 12; i++) {
+      nozzleBottles500[i] -= batch500[i];
+      if (nozzleBottles500[i] < 0) nozzleBottles500[i] = 0;
+
+      nozzleBottles1500[i] -= batch1500[i];
+      if (nozzleBottles1500[i] < 0) nozzleBottles1500[i] = 0;
+    }
+    portEXIT_CRITICAL(&counterMux);
+
+    forceSaveBottlesToFlash();
+    return true;
+  }
+
+  return false;
+}
+
+void transfer48hTask(void *pvParameters) {
+  for (;;) {
+    unsigned long nowMs = millis();
+    if ((nowMs - transferWindowStartMs) >= TRANSFER_INTERVAL_MS) {
+      if (WiFi.status() == WL_CONNECTED) {
+        if (transfer48hBottlesToFirebase()) {
+          transferWindowStartMs = millis();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10000));
+  }
+}
+
+String buildOfflineAppHtml() {
+  return R"rawliteral(
+<!DOCTYPE html>
+<html lang="ur" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Afuma Water Offline Control</title>
+<style>
+  * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, sans-serif; }
+  body { background: #ffffff; color: #0f172a; margin: 0; padding: 12px; }
+
+  .top-counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+  .cnt-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 14px; padding: 14px; text-align: center; }
+  .cnt-label { font-size: 14px; font-weight: 800; color: #0369a1; margin-bottom: 6px; }
+  .cnt-num { font-size: 28px; font-weight: 900; color: #0f172a; }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tab { flex: 1; padding: 12px; border: 1px solid #cbd5e1; border-radius: 10px; font-size: 15px; font-weight: 800; cursor: pointer; background: #f8fafc; color: #334155; }
+  .tab.active { background: #0284c7; color: #ffffff; border-color: #0284c7; }
+
+  .info-banner { background: #f1f5f9; border: 1px solid #cbd5e1; color: #1e293b; padding: 10px; border-radius: 10px; text-align: center; font-size: 13px; font-weight: 700; margin-bottom: 12px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+  .card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 14px; padding: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.05); }
+  .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; }
+  .nz-title { font-size: 17px; font-weight: 800; color: #0369a1; }
+
+  .pwr-btn { padding: 6px 14px; border: none; border-radius: 16px; font-size: 13px; font-weight: 800; cursor: pointer; }
+  .pwr-on { background: #16a34a; color: #ffffff; }
+  .pwr-off { background: #dc2626; color: #ffffff; }
+
+  .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .row label { flex: 1; font-size: 13px; font-weight: 700; color: #334155; }
+  .row input { width: 110px; padding: 7px; border-radius: 8px; border: 1px solid #94a3b8; background: #ffffff; color: #0f172a; font-size: 15px; text-align: center; font-weight: 700; }
+
+  .ml-btns { display: flex; gap: 6px; margin-bottom: 10px; }
+  .ml-btn { flex: 1; padding: 8px; border: 1px solid #94a3b8; border-radius: 8px; background: #ffffff; color: #0f172a; font-weight: 700; cursor: pointer; }
+  .ml-btn.sel { background: #0284c7; color: #ffffff; border-color: #0284c7; }
+
+  .save-btn { width: 100%; padding: 10px; border: none; border-radius: 8px; background: #16a34a; color: #ffffff; font-weight: 800; font-size: 14px; cursor: pointer; margin-top: 4px; }
+  .stats { margin-top: 8px; font-size: 12px; font-weight: 700; color: #475569; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+
+  <div class="top-counters">
+    <div class="cnt-box">
+      <div class="cnt-label">کل بوتل 500 ایم ایل</div>
+      <div class="cnt-num" id="tot500">0</div>
+    </div>
+    <div class="cnt-box">
+      <div class="cnt-label">کل بوتل 1500 ایم ایل</div>
+      <div class="cnt-num" id="tot1500">0</div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" id="tab1" onclick="switchSide(1)">سائیڈ 1 (نوزل 1 تا 6)</button>
+    <button class="tab" id="tab2" onclick="switchSide(2)">سائیڈ 2 (نوزل 7 تا 12)</button>
+  </div>
+
+  <div class="info-banner" id="groupInfo">پش بٹن 1 دبا کر چھوڑ دیں: نوزل 1 تا 6 اپنے سینسر پر بند ہوں گی</div>
+  <div class="grid" id="nozzlesGrid"></div>
+
+<script>
+  let activeSide = 1;
+  let latestData = null;
+
+  function switchSide(s) {
+    activeSide = s;
+    document.getElementById('tab1').className = 'tab ' + (s === 1 ? 'active' : '');
+    document.getElementById('tab2').className = 'tab ' + (s === 2 ? 'active' : '');
+    document.getElementById('groupInfo').innerText = (s === 1)
+      ? 'پش بٹن 1 دبا کر چھوڑ دیں: نوزل 1 تا 6 اپنے سینسر پر بند ہوں گی'
+      : 'پش بٹن 2 دبا کر چھوڑ دیں: نوزل 7 تا 12 اپنے سینسر پر بند ہوں گی';
+    renderGrid(true);
+  }
+
+  function renderGrid(forceRebuild) {
+    if (!latestData) return;
+    const isSide1 = (activeSide === 1);
+    const start = isSide1 ? 0 : 6;
+    const end = isSide1 ? 6 : 12;
+    const grid = document.getElementById('nozzlesGrid');
+
+    if (forceRebuild || grid.children.length === 0) {
+      grid.innerHTML = '';
+      for (let i = start; i < end; i++) {
+        const nz = latestData.nozzles[i];
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <div class="card-top">
+            <span class="nz-title">نوزل نمبر ${i + 1}</span>
+            <button id="pwr_${i}" class="pwr-btn ${nz.on ? 'pwr-on' : 'pwr-off'}" onclick="toggleNozzle(${i})">${nz.on ? 'آن (ON)' : 'آف (OFF)'}</button>
+          </div>
+          <div class="ml-btns">
+            <button id="b500_${i}" class="ml-btn ${nz.ml === 500 ? 'sel' : ''}" onclick="setMl(${i}, 500)">500 ml</button>
+            <button id="b1500_${i}" class="ml-btn ${nz.ml === 1500 ? 'sel' : ''}" onclick="setMl(${i}, 1500)">1500 ml</button>
+          </div>
+          <div class="row">
+            <label>500 ml پلس:</label>
+            <input type="number" id="p5_${i}" value="${nz.p500}">
+          </div>
+          <div class="row">
+            <label>1500 ml پلس:</label>
+            <input type="number" id="p15_${i}" value="${nz.p1500}">
+          </div>
+          <button class="save-btn" onclick="saveNozzle(${i})">محفوظ کریں (Save)</button>
+          <div class="stats">
+            <span id="act_${i}">رواں پلس: ${nz.act} / ${nz.tgt}</span>
+            <span id="cnt_${i}">500ml: ${nz.b500} | 1500ml: ${nz.b1500}</span>
+          </div>
+        `;
+        grid.appendChild(card);
+      }
+    } else {
+      for (let i = start; i < end; i++) {
+        const nz = latestData.nozzles[i];
+        const pwrEl = document.getElementById(`pwr_${i}`);
+        if (pwrEl) {
+          pwrEl.className = 'pwr-btn ' + (nz.on ? 'pwr-on' : 'pwr-off');
+          pwrEl.innerText = nz.on ? 'آن (ON)' : 'آف (OFF)';
+        }
+        const actEl = document.getElementById(`act_${i}`);
+        if (actEl) actEl.innerText = `رواں پلس: ${nz.act} / ${nz.tgt}`;
+        const cntEl = document.getElementById(`cnt_${i}`);
+        if (cntEl) cntEl.innerText = `500ml: ${nz.b500} | 1500ml: ${nz.b1500}`;
+      }
+    }
+  }
+
+  function toggleNozzle(idx) {
+    const curOn = latestData && latestData.nozzles[idx] ? latestData.nozzles[idx].on : false;
+    const nextState = curOn ? 0 : 1;
+    fetch(`/set_nozzle?idx=${idx}&on=${nextState}`).then(() => poll());
+  }
+
+  function setMl(idx, ml) {
+    fetch(`/set_nozzle?idx=${idx}&ml=${ml}`).then(() => {
+      document.getElementById(`b500_${idx}`).className = 'ml-btn ' + (ml === 500 ? 'sel' : '');
+      document.getElementById(`b1500_${idx}`).className = 'ml-btn ' + (ml === 1500 ? 'sel' : '');
+    });
+  }
+
+  function saveNozzle(idx) {
+    const p5 = document.getElementById(`p5_${idx}`).value;
+    const p15 = document.getElementById(`p15_${idx}`).value;
+    fetch(`/set_nozzle?idx=${idx}&p5=${p5}&p15=${p15}`).then(r => r.json()).then(res => {
+      if (res.ok) alert('نوزل ' + (idx + 1) + ' کے پلس سیٹ ہو گئے!');
+    });
+  }
+
+  function poll() {
+    fetch('/status').then(r => r.json()).then(d => {
+      const firstLoad = (latestData === null);
+      latestData = d;
+      document.getElementById('tot500').innerText = d.total500;
+      document.getElementById('tot1500').innerText = d.total1500;
+      renderGrid(firstLoad);
+    }).catch(() => {});
+  }
+
+  setInterval(poll, 1000);
+  poll();
+</script>
+</body>
+</html>
+)rawliteral";
+}
+
+void handleRoot() {
+  server.send(200, "text/html", buildOfflineAppHtml());
+}
+
+void handleStatus() {
+  long total500 = 0;
+  long total1500 = 0;
+
+  portENTER_CRITICAL(&counterMux);
+  for (int i = 0; i < 12; i++) {
+    total500 += nozzleBottles500[i];
+    total1500 += nozzleBottles1500[i];
+  }
+  portEXIT_CRITICAL(&counterMux);
+
+  String json = "{";
+  json += "\"total500\":" + String(total500) + ",";
+  json += "\"total1500\":" + String(total1500) + ",";
+  json += "\"nozzles\":[";
+  for (int i = 0; i < 12; i++) {
+    if (i > 0) json += ",";
+    json += "{";
+    json += "\"on\":" + String(nozzleIsOn[i] ? "true" : "false") + ",";
+    json += "\"ml\":" + String(nozzleSelectedMl[i]) + ",";
+    json += "\"p500\":" + String(nozzlePulses500[i]) + ",";
+    json += "\"p1500\":" + String(nozzlePulses1500[i]) + ",";
+    json += "\"act\":" + String(nozzleActivePulses[i]) + ",";
+    json += "\"tgt\":" + String(nozzleTargetPulses[i]) + ",";
+    json += "\"b500\":" + String(nozzleBottles500[i]) + ",";
+    json += "\"b1500\":" + String(nozzleBottles1500[i]);
+    json += "}";
+  }
+  json += "]}";
+  server.send(200, "application/json", json);
+}
+
+void handleSetNozzle() {
+  if (!server.hasArg("idx")) {
+    server.send(400, "application/json", "{\"ok\":false}");
+    return;
+  }
+  int idx = server.arg("idx").toInt();
+  if (idx < 0 || idx >= 12) {
+    server.send(400, "application/json", "{\"ok\":false}");
+    return;
+  }
+
+  if (server.hasArg("on")) {
+    bool turnOn = (server.arg("on").toInt() == 1);
+    setValveState(idx, turnOn);
+  }
+  if (server.hasArg("ml")) {
+    int ml = server.arg("ml").toInt();
+    nozzleSelectedMl[idx] = (ml == 1500) ? 1500 : 500;
+    nozzleTargetPulses[idx] = (nozzleSelectedMl[idx] == 1500) ? nozzlePulses1500[idx] : nozzlePulses500[idx];
+    flashDirty = true;
+  }
+  if (server.hasArg("p5")) {
+    int p5 = server.arg("p5").toInt();
+    if (p5 > 0) {
+      nozzlePulses500[idx] = p5;
+      flashDirty = true;
+    }
+  }
+  if (server.hasArg("p15")) {
+    int p15 = server.arg("p15").toInt();
+    if (p15 > 0) {
+      nozzlePulses1500[idx] = p15;
+      flashDirty = true;
+    }
+  }
+
+  nozzleTargetPulses[idx] = (nozzleSelectedMl[idx] == 1500) ? nozzlePulses1500[idx] : nozzlePulses500[idx];
+  forceSaveBottlesToFlash();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PUSH_BTN_1_6_PIN, INPUT_PULLUP);
+  pinMode(PUSH_BTN_7_12_PIN, INPUT_PULLUP);
+
+  void (*isrTable[12])() = {
+    nzISR0, nzISR1, nzISR2, nzISR3, nzISR4, nzISR5,
+    nzISR6, nzISR7, nzISR8, nzISR9, nzISR10, nzISR11
+  };
+
+  for (int i = 0; i < 12; i++) {
+    pinMode(VALVE_PINS[i], OUTPUT);
+    digitalWrite(VALVE_PINS[i], HIGH);
+
+    if (SENSOR_PINS[i] == 35 || SENSOR_PINS[i] == 36 || SENSOR_PINS[i] == 37) {
+      pinMode(SENSOR_PINS[i], INPUT);
+    } else {
+      pinMode(SENSOR_PINS[i], INPUT_PULLUP);
+    }
+    attachInterrupt(digitalPinToInterrupt(SENSOR_PINS[i]), isrTable[i], FALLING);
+  }
+
+  loadSavedDataFromFlash();
+  transferWindowStartMs = millis();
+
+  for (int i = 0; i < 12; i++) {
+    digitalWrite(VALVE_PINS[i], HIGH);
+  }
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.begin(HOME_SSID, HOME_PASS);
+
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.on("/set_nozzle", handleSetNozzle);
+  server.onNotFound(handleRoot);
+  server.begin();
+
+  xTaskCreatePinnedToCore(
+    transfer48hTask,
+    "Transfer48hTask",
+    8192,
+    NULL,
+    1,
+    NULL,
+    0
+  );
+}
+
+void loop() {
+  dnsServer.processNextRequest();
+  server.handleClient();
+  updatePushButtons();
+  processCompletedNozzles();
+
+  unsigned long now = millis();
+  if (WiFi.status() != WL_CONNECTED && (now - lastWifiRetryMs >= 10000)) {
+    lastWifiRetryMs = now;
+    WiFi.begin(HOME_SSID, HOME_PASS);
+  }
+
+  if (flashDirty && (now - lastFlashSaveMs >= FLASH_SAVE_INTERVAL_MS)) {
+    lastFlashSaveMs = now;
+    saveBottlesToFlash();
+  }
+}
+        
