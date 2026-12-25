@@ -1,0 +1,1407 @@
+name: Build Afuma Water Atm App (AAB, APK & PEM)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'ایپ کا نام درج کریں'
+        required: true
+        default: 'Afuma Water Atm'
+      package_name:
+        description: 'پیکیج کا نام (com.example.app)'
+        required: true
+        default: 'com.afumawater.atm'
+      version_code:
+        description: 'ورژن کوڈ لکھیں'
+        required: true
+        default: '10010'
+      version_name:
+        description: 'ورژن کا نام لکھیں'
+        required: true
+        default: '1.1.0'
+      live_url:
+        description: 'بلاگر یا ایپ کا لائیو لنک'
+        required: false
+        default: 'https://afumawater.blogspot.com/'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Install Tools
+        run: sudo apt-get update && sudo apt-get install -y imagemagick curl
+
+      - name: Prepare Project & Icons
+        run: |
+          PKG_NAME="${{ github.event.inputs.package_name || 'com.afumawater.atm' }}"
+          PKG_PATH=$(echo "$PKG_NAME" | tr '.' '/')
+
+          mkdir -p app/src/main/res/drawable \
+                   app/src/main/res/mipmap-mdpi \
+                   app/src/main/res/mipmap-hdpi \
+                   app/src/main/res/mipmap-xhdpi \
+                   app/src/main/res/mipmap-xxhdpi \
+                   app/src/main/res/mipmap-xxxhdpi \
+                   app/src/main/res/xml \
+                   app/src/main/assets \
+                   "app/src/main/java/$PKG_PATH"
+
+          curl -s -L "https://i.ibb.co/Qj77DTbD/136711.jpg" -o raw_logo.jpg
+          convert raw_logo.jpg -resize 512x512\! app/src/main/res/drawable/ic_launcher.png
+          convert raw_logo.jpg -resize 48x48\!   app/src/main/res/mipmap-mdpi/ic_launcher.png
+          convert raw_logo.jpg -resize 72x72\!   app/src/main/res/mipmap-hdpi/ic_launcher.png
+          convert raw_logo.jpg -resize 96x96\!   app/src/main/res/mipmap-xhdpi/ic_launcher.png
+          convert raw_logo.jpg -resize 144x144\! app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+          convert raw_logo.jpg -resize 192x192\! app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+
+          cat << 'EOF' > app/src/main/res/xml/device_filter.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- ESP32-S3 / ESP32-C3 Native USB -->
+              <usb-device vendor-id="12346" product-id="4097" />
+              <usb-device vendor-id="12346" />
+              <!-- CP210x Silicon Labs -->
+              <usb-device vendor-id="4292" product-id="60000" />
+              <usb-device vendor-id="4292" product-id="60016" />
+              <usb-device vendor-id="4292" />
+              <!-- CH340 / CH341 / CH9102 -->
+              <usb-device vendor-id="6790" product-id="29987" />
+              <usb-device vendor-id="6790" product-id="21972" />
+              <usb-device vendor-id="6790" />
+              <!-- FTDI -->
+              <usb-device vendor-id="1027" product-id="24577" />
+              <usb-device vendor-id="1027" />
+          </resources>
+          EOF
+
+      - name: Generate Built-in USB ATM Control UI (Final Edition)
+        run: |
+          cat << 'EOF' > app/src/main/assets/usb_atm.html
+          <!DOCTYPE html>
+          <html lang="ur" dir="rtl" id="htmlRoot">
+          <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <title>Afuma Water ATM</title>
+          <style>
+            * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+            html, body {
+              margin: 0;
+              padding: 0;
+              min-height: 100%;
+            }
+            body {
+              font-family: 'Segoe UI', Tahoma, sans-serif;
+              background: linear-gradient(160deg, #003566 0%, #006494 50%, #0096c7 100%);
+              padding: 28px 12px 24px 12px;
+              display: flex;
+              flex-direction: column;
+              align-items: center;
+              color: #0f172a;
+            }
+            .card {
+              width: 100%;
+              max-width: 430px;
+              background: #ffffff;
+              border-radius: 24px;
+              padding: 15px 15px 17px 15px;
+              box-shadow: 0 18px 40px rgba(0, 29, 61, 0.45);
+              border: 2px solid rgba(255, 255, 255, 0.9);
+            }
+
+            button {
+              position: relative;
+              overflow: hidden;
+              transition: transform 0.1s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.1s ease, filter 0.1s ease;
+              cursor: pointer;
+            }
+            button:active, button.is-pressed {
+              transform: translateY(3px) scale(0.96) !important;
+              box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28) !important;
+              filter: brightness(0.88);
+            }
+
+            .top-switches {
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              gap: 10px;
+              margin-bottom: 10px;
+            }
+            .btn-lang {
+              flex: 1;
+              padding: 9px;
+              border-radius: 12px;
+              border: 2px solid #0077b6;
+              background: #e0f2fe;
+              color: #00509d;
+              font-weight: 900;
+              font-size: 14.5px;
+              box-shadow: 0 3px 0 #90e0ef;
+            }
+            .btn-lang.active {
+              background: linear-gradient(135deg, #0077b6 0%, #00509d 100%);
+              color: #ffffff;
+              border-color: #003566;
+              box-shadow: 0 3px 0 #003566, 0 5px 12px rgba(0, 119, 182, 0.35);
+            }
+
+            .usb-connect-bar {
+              width: 100%;
+              padding: 10px 12px;
+              border-radius: 13px;
+              border: none;
+              font-size: 14px;
+              font-weight: 900;
+              margin-bottom: 11px;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              gap: 7px;
+              color: #ffffff;
+            }
+            .btn-connect-no {
+              background: linear-gradient(135deg, #ef233c 0%, #d90429 100%);
+              box-shadow: 0 4px 0 #9b001c, 0 6px 14px rgba(217, 4, 41, 0.35);
+            }
+            .btn-connect-ok {
+              background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
+              box-shadow: 0 4px 0 #14532d, 0 6px 14px rgba(22, 163, 74, 0.35);
+            }
+
+            /* لوگو اور دائیں بائیں مشین نمبر اور پلس بیج */
+            .brand-header-row {
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              gap: 6px;
+              margin-bottom: 11px;
+            }
+            .side-info-pill {
+              flex: 1;
+              background: #caf0f8;
+              border: 1.5px solid #48cae4;
+              color: #00509d;
+              padding: 6px 6px;
+              border-radius: 13px;
+              font-weight: 900;
+              font-size: 12px;
+              text-align: center;
+              line-height: 1.35;
+              box-shadow: 0 2px 6px rgba(0, 119, 182, 0.14);
+            }
+            .brand-center-col {
+              text-align: center;
+              flex-shrink: 0;
+            }
+            .brand-center-col img {
+              width: 68px;
+              height: 68px;
+              border-radius: 50%;
+              border: 3.5px solid #0077b6;
+              box-shadow: 0 5px 14px rgba(0, 119, 182, 0.3);
+              display: block;
+              margin: 0 auto 4px auto;
+            }
+            .brand-center-col h1 {
+              margin: 0;
+              font-size: 21px;
+              font-weight: 900;
+              color: #003566;
+            }
+
+            .stats-row {
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              gap: 6px;
+              margin-bottom: 10px;
+              font-size: 12.5px;
+              font-weight: 900;
+            }
+            .pill-online {
+              background: linear-gradient(135deg, #16a34a, #15803d);
+              color: #fff;
+              padding: 7px 13px;
+              border-radius: 999px;
+              box-shadow: 0 3px 8px rgba(22, 163, 74, 0.35);
+            }
+            .pill-offline {
+              background: linear-gradient(135deg, #ef233c, #d90429);
+              color: #fff;
+              padding: 7px 13px;
+              border-radius: 999px;
+              box-shadow: 0 3px 8px rgba(217, 4, 41, 0.35);
+            }
+            .pill-sync {
+              background: linear-gradient(135deg, #0096c7, #0077b6);
+              color: #fff;
+              border: none;
+              padding: 7px 16px;
+              border-radius: 999px;
+              font-weight: 900;
+              font-size: 13px;
+              box-shadow: 0 3px 0 #003566, 0 5px 10px rgba(0, 119, 182, 0.35);
+            }
+            .pill-sync.sync-active {
+              background: linear-gradient(135deg, #f59e0b, #d97706);
+              box-shadow: 0 3px 0 #92400e;
+            }
+            .pill-rate {
+              background: #f1f5f9;
+              border: 2px solid #94a3b8;
+              color: #0f172a;
+              padding: 6px 11px;
+              border-radius: 999px;
+              direction: ltr;
+            }
+
+            .last-card {
+              border: 2px solid #0096c7;
+              background: linear-gradient(180deg, #e0f2fe 0%, #bae6fd 100%);
+              border-radius: 16px;
+              padding: 9px 12px;
+              text-align: center;
+              margin-bottom: 10px;
+              box-shadow: 0 4px 12px rgba(0, 119, 182, 0.14);
+            }
+            .last-vals {
+              display: flex;
+              justify-content: space-around;
+              background: #ffffff;
+              border: 1.5px solid #7dd3fc;
+              border-radius: 11px;
+              padding: 7px;
+              margin: 5px 0;
+              font-size: 20px;
+              font-weight: 900;
+              direction: ltr;
+            }
+            .panel {
+              background: #f0f9ff;
+              border: 2px solid #7dd3fc;
+              border-radius: 16px;
+              padding: 12px 12px;
+              text-align: center;
+              margin-bottom: 10px;
+            }
+            .step-badge {
+              display: inline-block;
+              background: linear-gradient(135deg, #00509d, #0077b6);
+              color: #ffffff;
+              padding: 5px 16px;
+              border-radius: 999px;
+              font-size: 13.5px;
+              font-weight: 900;
+              margin-bottom: 8px;
+              box-shadow: 0 3px 8px rgba(0, 80, 157, 0.25);
+            }
+            input {
+              width: 100%;
+              padding: 11px;
+              border: 2px solid #64748b;
+              border-radius: 12px;
+              font-size: 18px;
+              font-weight: 900;
+              text-align: center;
+              margin-bottom: 8px;
+              background: #ffffff;
+              direction: ltr;
+              color: #0f172a;
+            }
+            input:focus {
+              outline: none;
+              border-color: #0077b6;
+              background: #ffffff;
+              box-shadow: 0 0 0 3px rgba(0, 119, 182, 0.25);
+            }
+
+            .dual-action-row {
+              display: grid;
+              grid-template-columns: 1fr 1fr;
+              gap: 9px;
+              margin-top: 6px;
+            }
+            .btn-dual {
+              padding: 12px 8px;
+              border: none;
+              border-radius: 13px;
+              font-size: 14.5px;
+              font-weight: 900;
+              color: #ffffff;
+            }
+
+            .btn-full {
+              width: 100%;
+              padding: 13px;
+              border: none;
+              border-radius: 13px;
+              font-size: 15.5px;
+              font-weight: 900;
+              color: #ffffff;
+              margin-top: 6px;
+            }
+            .btn-green {
+              background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
+              box-shadow: 0 4px 0 #14532d, 0 6px 14px rgba(22, 163, 74, 0.35);
+            }
+            .btn-amber {
+              background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+              box-shadow: 0 4px 0 #92400e, 0 6px 14px rgba(217, 119, 6, 0.35);
+            }
+            .btn-red {
+              background: linear-gradient(135deg, #ef233c 0%, #d90429 100%);
+              box-shadow: 0 4px 0 #9b001c, 0 6px 14px rgba(217, 4, 41, 0.35);
+            }
+            .btn-slate {
+              background: linear-gradient(135deg, #475569 0%, #334155 100%);
+              box-shadow: 0 4px 0 #1e293b, 0 5px 12px rgba(51, 65, 85, 0.32);
+            }
+
+            .meter-grid {
+              display: grid;
+              grid-template-columns: 1fr 1fr;
+              gap: 8px;
+              margin: 8px 0;
+            }
+            .meter-box {
+              background: #ffffff;
+              border: 2px solid #0096c7;
+              border-radius: 12px;
+              padding: 7px;
+            }
+            .meter-val {
+              font-size: 20px;
+              font-weight: 900;
+              color: #003566;
+              direction: ltr;
+            }
+
+            .bottle-bar {
+              width: 100%;
+              padding: 13px;
+              border-radius: 13px;
+              text-align: center;
+              font-size: 16px;
+              font-weight: 900;
+              color: #ffffff;
+              margin-bottom: 10px;
+              border: none;
+            }
+            .bottle-no {
+              background: linear-gradient(135deg, #ef233c 0%, #d90429 100%);
+              box-shadow: 0 4px 0 #9b001c, 0 6px 14px rgba(217, 4, 41, 0.35);
+            }
+            .bottle-yes {
+              background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
+              box-shadow: 0 4px 0 #14532d, 0 6px 14px rgba(22, 163, 74, 0.35);
+            }
+            .bottle-paused {
+              background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+              box-shadow: 0 4px 0 #92400e, 0 6px 14px rgba(217, 119, 6, 0.35);
+            }
+            .hidden { display: none !important; }
+            .msg { font-size: 13.5px; font-weight: 900; margin-top: 5px; min-height: 18px; }
+          </style>
+          </head>
+          <body>
+          <div class="card">
+            <div class="top-switches">
+              <button id="btnUr" class="btn-lang active" onclick="pressEffect(this); setLang('ur')">اردو</button>
+              <button id="btnEn" class="btn-lang" onclick="pressEffect(this); setLang('en')">English</button>
+            </div>
+
+            <button id="btnUsbConnect" class="usb-connect-bar btn-connect-no" onclick="pressEffect(this); connectUsbNow()">
+              🔌 مشین کنیکٹ کریں (USB Connect)
+            </button>
+
+            <!-- Afuma Water کے دائیں طرف مشین نمبر اور بائیں طرف ایڈمن کے سیٹ کردہ پلس -->
+            <div class="brand-header-row">
+              <div class="side-info-pill" id="machineBadge">🏢 مشین نمبر<br>1</div>
+              <div class="brand-center-col">
+                <img src="file:///android_res/drawable/ic_launcher.png" alt="Logo">
+                <h1>Afuma Water</h1>
+              </div>
+              <div class="side-info-pill" id="pulsesBadge">⚙️ فلو پلس<br>580 P</div>
+            </div>
+
+            <div class="stats-row">
+              <span id="netBadge" class="pill-offline">آف لائن (0)</span>
+              <button class="pill-sync" id="btnSync" onclick="pressEffect(this); triggerManualSync()">Sync 🔄</button>
+              <span id="rateBadge" class="pill-rate">Rs. 10 / Liter</span>
+            </div>
+
+            <div class="last-card" id="lastSaleBox">
+              <div style="font-weight:900;color:#00509d;font-size:13.5px;" id="lblLast">💧 آخری بار لیا گیا پانی</div>
+              <div class="last-vals">
+                <span style="color:#15803d;" id="lastAmt">Rs. 0.00</span>
+                <span style="color:#003566;" id="lastLit">0.00 Liter</span>
+              </div>
+              <div style="font-size:12.5px;font-weight:900;color:#334155;" id="lastDt">🕒 تازہ ترین ریکارڈ</div>
+            </div>
+
+            <!-- مرحلہ 1: موبائل نمبر -->
+            <div id="step1" class="panel">
+              <div class="step-badge" id="lblS1">مرحلہ 1: موبائل نمبر درج کریں</div>
+              <input type="tel" id="inpPhone" maxlength="11" placeholder="03001234567" oninput="onPhoneInput()">
+              <div id="custPreview" style="font-weight:900;color:#15803d;font-size:16px;"></div>
+              <div id="msg1" class="msg" style="color:#d90429;"></div>
+            </div>
+
+            <!-- مرحلہ 2: پاسورڈ اور پن کوڈ -->
+            <div id="step2" class="panel hidden">
+              <div class="step-badge" id="lblS2">مرحلہ 2: پاسورڈ اور پن کوڈ</div>
+              <div id="s2UserTitle" style="font-weight:900;color:#003566;margin-bottom:8px;font-size:15.5px;"></div>
+              <input type="password" id="inpPass" placeholder="پاسورڈ درج کریں" oninput="onAuthInput()">
+              <input type="password" id="inpPin" inputmode="numeric" maxlength="4" placeholder="4 ہندسوں کا PIN" oninput="onAuthInput()">
+              <div id="msg2" class="msg" style="color:#d90429;"></div>
+            </div>
+
+            <!-- مرحلہ 3: لیٹر درج کریں -->
+            <div id="step3" class="panel hidden">
+              <div class="step-badge" id="lblS3">مرحلہ 3: پانی کی مقدار (لیٹر)</div>
+              <div id="s3BalInfo" style="font-weight:900;color:#15803d;font-size:17px;margin-bottom:8px;"></div>
+              <input type="number" step="0.1" id="inpLiters" placeholder="1 لیٹر یا 5 لیٹر">
+              <div id="lblLitHint" style="font-size:12.5px;font-weight:900;color:#334155;margin-bottom:6px;">
+                لیٹر لکھیں (خالی چھوڑنے پر پورے بیلنس کا پانی آئے گا)
+              </div>
+              <div class="dual-action-row">
+                <button class="btn-dual btn-green" id="btnStartWater" onclick="pressEffect(this); startDispensing()">💧 پانی اسٹارٹ کریں</button>
+                <button class="btn-dual btn-slate" id="btnCancelStep3" onclick="pressEffect(this); resetToStep1()">⬅ منسوخ کریں</button>
+              </div>
+              <div id="msg3" class="msg" style="color:#d90429;"></div>
+            </div>
+
+            <!-- مرحلہ 4: لائیو پانی جاری ہے (صرف وقفہ/دوبارہ چلائیں اور ہوم پیج بٹن + نیچے بوتل اسٹیٹس پٹی) -->
+            <div id="step4" class="panel hidden">
+              <div class="step-badge" style="background:linear-gradient(135deg,#16a34a,#15803d);" id="lblS4">🚰 پانی جاری ہے</div>
+              <div id="liveCustName" style="font-weight:900;font-size:17px;color:#003566;margin-bottom:4px;"></div>
+              <div class="meter-grid">
+                <div class="meter-box">
+                  <div style="font-size:12.5px;font-weight:900;" id="lblLiveLit">لیٹر (Liter)</div>
+                  <div class="meter-val" id="liveLiters">0.00 Liter</div>
+                </div>
+                <div class="meter-box">
+                  <div style="font-size:12.5px;font-weight:900;" id="lblLiveCost">رقم (Cost)</div>
+                  <div class="meter-val" id="liveCost">Rs. 0.00</div>
+                </div>
+                <div class="meter-box" style="grid-column:1/-1;">
+                  <div style="font-size:12.5px;font-weight:900;" id="lblLiveRem">بقایا بیلنس (Remaining Balance)</div>
+                  <div class="meter-val" style="color:#15803d;" id="liveRemBal">Rs. 0.00</div>
+                </div>
+              </div>
+              <div class="dual-action-row">
+                <button class="btn-dual btn-amber" id="btnTogglePause" onclick="pressEffect(this); togglePauseResume()">⏸ وقفہ (Stop)</button>
+                <button class="btn-dual btn-red" id="btnHomeCancel" onclick="pressEffect(this); finishToHomePage()">🏠 ہوم پیج (Cancel)</button>
+              </div>
+            </div>
+
+            <!-- بوتل اسٹیٹس پٹی -->
+            <button type="button" id="bottleBar" class="bottle-bar bottle-no" onclick="pressEffect(this); sendCmd({cmd:'STATUS', token:activeToken})">⚠️ پہلے بوتل رکھیں!</button>
+
+            <!-- بیلنس اور اکاؤنٹ بٹن (مرحلہ 4 پر چھپ جائے گا) -->
+            <button class="btn-full btn-green" id="btnOpenPortal" style="margin-top:0;padding:13px;font-size:15px;" onclick="pressEffect(this); openPortalApp()">
+              📱 اپنا بیلنس دیکھیں اور نیا اکاؤنٹ بنائیں
+            </button>
+          </div>
+
+          <script>
+            let lang = 'ur';
+            let verifiedPhone = '';
+            let verifiedName = '';
+            let verifiedBal = 0;
+            let currentRate = 10;
+            let currentPulses = 580;
+            let activeToken = '';
+            let autoVerifyTimer = null;
+            let isVerifyingNow = false;
+            let isUsbConnectedState = false;
+            let isBottlePlacedState = false;
+            let isPausedState = false;
+            let isSessionActiveState = false;
+            let currentMachineNum = '1';
+            let isOnlineState = false;
+            let currentCustCount = 0;
+            let syncFeedbackTimer = null;
+
+            function pressEffect(el) {
+              if (!el) return;
+              el.classList.add('is-pressed');
+              setTimeout(() => el.classList.remove('is-pressed'), 160);
+            }
+
+            const I18N = {
+              ur: {
+                usbConn: '✅ مشین جڑی ہوئی ہے (USB Connected)',
+                usbDisc: '🔌 مشین کنیکٹ کریں (USB Connect)',
+                machineHtml: '🏢 مشین نمبر<br>',
+                pulsesHtml: '⚙️ فلو پلس<br>',
+                online: 'آن لائن',
+                offline: 'آف لائن',
+                syncNormal: 'Sync 🔄',
+                syncBusy: '⏳ Syncing...',
+                syncDone: '✅ Synced!',
+                lastWater: '💧 آخری بار لیا گیا پانی',
+                recentRec: '🕒 تازہ ترین ریکارڈ',
+                s1: 'مرحلہ 1: موبائل نمبر درج کریں',
+                s2: 'مرحلہ 2: پاسورڈ اور پن کوڈ',
+                passPh: 'پاسورڈ درج کریں',
+                pinPh: '4 ہندسوں کا PIN',
+                s3: 'مرحلہ 3: پانی کی مقدار (لیٹر)',
+                balLabel: 'بیلنس',
+                litPh: '1 لیٹر یا 5 لیٹر',
+                litHint: 'لیٹر لکھیں (خالی چھوڑنے پر پورے بیلنس کا پانی آئے گا)',
+                startBtn: '💧 پانی اسٹارٹ کریں',
+                cancelBtn: '⬅ منسوخ کریں',
+                s4: '🚰 پانی جاری ہے',
+                liveLit: 'لیٹر (Liter)',
+                liveCost: 'رقم (Cost)',
+                liveRem: 'بقایا بیلنس (Remaining Balance)',
+                pauseBtn: '⏸ وقفہ (Stop)',
+                resumeBtn: '▶ دوبارہ چلائیں',
+                homeBtn: '🏠 ہوم پیج (Cancel)',
+                bottleYes: '✅ بوتل رکھی ہوئی ہے (Ready)',
+                bottleNo: '⚠️ پہلے بوتل رکھیں!',
+                bottlePaused: '⏸ مشین رکی ہوئی ہے! دوبارہ چلائیں دبائیں',
+                portalBtn: '📱 اپنا بیلنس دیکھیں اور نیا اکاؤنٹ بنائیں',
+                errNotFound: '❌ یہ موبائل نمبر رجسٹرڈ نہیں ہے',
+                errAuth: '❌ پاسورڈ یا پن کوڈ غلط ہے!',
+                errStart: 'پہلے بوتل رکھیں یا بیلنس چیک کریں'
+              },
+              en: {
+                usbConn: '✅ Machine Connected (USB)',
+                usbDisc: '🔌 Connect Machine (USB)',
+                machineHtml: '🏢 Machine #<br>',
+                pulsesHtml: '⚙️ Pulses<br>',
+                online: 'Online',
+                offline: 'Offline',
+                syncNormal: 'Sync 🔄',
+                syncBusy: '⏳ Syncing...',
+                syncDone: '✅ Synced!',
+                lastWater: '💧 Last Water Dispensed',
+                recentRec: '🕒 Latest Record',
+                s1: 'Step 1: Enter Mobile Number',
+                s2: 'Step 2: Password & PIN',
+                passPh: 'Enter Password',
+                pinPh: 'Enter 4-Digit PIN',
+                s3: 'Step 3: Water Quantity (Liter)',
+                balLabel: 'Balance',
+                litPh: '1 Liter or 5 Liter',
+                litHint: 'Enter Liter (Leave empty for full balance)',
+                startBtn: '💧 Start Water',
+                cancelBtn: '⬅ Cancel',
+                s4: '🚰 Dispensing Water',
+                liveLit: 'Liter',
+                liveCost: 'Cost',
+                liveRem: 'Remaining Balance',
+                pauseBtn: '⏸ Stop',
+                resumeBtn: '▶ Resume',
+                homeBtn: '🏠 Home Page (Cancel)',
+                bottleYes: '✅ Bottle Placed (Ready)',
+                bottleNo: '⚠️ Place Bottle First!',
+                bottlePaused: '⏸ Paused! Press Resume to continue',
+                portalBtn: '📱 Check Balance & Create Account',
+                errNotFound: '❌ Mobile number not registered',
+                errAuth: '❌ Invalid Password or PIN!',
+                errStart: 'Place bottle first or check balance'
+              }
+            };
+
+            function updateBottleAndPauseUI() {
+              const t = I18N[lang];
+              const bb = document.getElementById('bottleBar');
+              const tp = document.getElementById('btnTogglePause');
+              if (isSessionActiveState && isPausedState) {
+                bb.className = 'bottle-bar bottle-paused';
+                bb.innerText = t.bottlePaused;
+                tp.className = 'btn-dual btn-green';
+                tp.innerText = t.resumeBtn;
+              } else {
+                bb.className = 'bottle-bar ' + (isBottlePlacedState ? 'bottle-yes' : 'bottle-no');
+                bb.innerText = isBottlePlacedState ? t.bottleYes : t.bottleNo;
+                tp.className = 'btn-dual btn-amber';
+                tp.innerText = t.pauseBtn;
+              }
+            }
+
+            function applyLanguageTexts() {
+              const t = I18N[lang];
+              document.documentElement.lang = lang;
+              document.documentElement.dir = lang === 'en' ? 'ltr' : 'rtl';
+              document.getElementById('btnUr').classList.toggle('active', lang === 'ur');
+              document.getElementById('btnEn').classList.toggle('active', lang === 'en');
+
+              document.getElementById('btnUsbConnect').innerText = isUsbConnectedState ? t.usbConn : t.usbDisc;
+              document.getElementById('machineBadge').innerHTML = t.machineHtml + currentMachineNum;
+              document.getElementById('pulsesBadge').innerHTML = t.pulsesHtml + Number(currentPulses).toFixed(0) + ' P';
+              document.getElementById('netBadge').innerText = (isOnlineState ? t.online : t.offline) + ' (' + currentCustCount + ')';
+              document.getElementById('lblLast').innerText = t.lastWater;
+              document.getElementById('lblS1').innerText = t.s1;
+              document.getElementById('lblS2').innerText = t.s2;
+              document.getElementById('inpPass').placeholder = t.passPh;
+              document.getElementById('inpPin').placeholder = t.pinPh;
+              document.getElementById('lblS3').innerText = t.s3;
+              if (verifiedName) {
+                document.getElementById('s3BalInfo').innerText = '👤 ' + verifiedName + ' | ' + t.balLabel + ': Rs. ' + Number(verifiedBal).toFixed(2);
+              }
+              document.getElementById('inpLiters').placeholder = t.litPh;
+              document.getElementById('lblLitHint').innerText = t.litHint;
+              document.getElementById('btnStartWater').innerText = t.startBtn;
+              document.getElementById('btnCancelStep3').innerText = t.cancelBtn;
+              document.getElementById('lblS4').innerText = t.s4;
+              document.getElementById('lblLiveLit').innerText = t.liveLit;
+              document.getElementById('lblLiveCost').innerText = t.liveCost;
+              document.getElementById('lblLiveRem').innerText = t.liveRem;
+              document.getElementById('btnHomeCancel').innerText = t.homeBtn;
+              document.getElementById('btnOpenPortal').innerText = t.portalBtn;
+              updateBottleAndPauseUI();
+            }
+
+            function setLang(l) {
+              lang = l;
+              applyLanguageTexts();
+            }
+
+            function triggerManualSync() {
+              const t = I18N[lang];
+              const sb = document.getElementById('btnSync');
+              sb.classList.add('sync-active');
+              sb.innerText = t.syncBusy;
+              sendCmd({ cmd: 'SYNC_NOW' });
+              if (syncFeedbackTimer) clearTimeout(syncFeedbackTimer);
+              syncFeedbackTimer = setTimeout(() => {
+                sb.innerText = t.syncDone;
+                setTimeout(() => {
+                  sb.classList.remove('sync-active');
+                  sb.innerText = t.syncNormal;
+                }, 1500);
+              }, 2200);
+            }
+
+            function connectUsbNow() {
+              if (window.UsbAtm) window.UsbAtm.connectUsb();
+            }
+
+            function openPortalApp() {
+              if (window.UsbAtm) {
+                window.UsbAtm.openCustomerPortal();
+              } else {
+                window.location.href = "https://afumawater.blogspot.com/";
+              }
+            }
+
+            function sendCmd(obj) {
+              if (window.UsbAtm) window.UsbAtm.sendCommand(JSON.stringify(obj));
+            }
+
+            function onPhoneInput() {
+              const p = document.getElementById('inpPhone').value.replace(/\D/g, '');
+              document.getElementById('inpPhone').value = p;
+              document.getElementById('msg1').innerText = '';
+              if (p.length >= 11) {
+                verifiedPhone = p;
+                sendCmd({ cmd: 'CHECK_NAME', phone: p });
+              } else {
+                verifiedName = '';
+                document.getElementById('custPreview').innerText = '';
+              }
+            }
+
+            function moveToStep2Auto() {
+              document.getElementById('s2UserTitle').innerText = '👤 ' + verifiedName + ' (' + verifiedPhone + ')';
+              document.getElementById('step1').classList.add('hidden');
+              document.getElementById('step2').classList.remove('hidden');
+              document.getElementById('inpPass').focus();
+            }
+
+            function onAuthInput() {
+              const pass = document.getElementById('inpPass').value.trim();
+              const pin = document.getElementById('inpPin').value.replace(/\D/g, '');
+              document.getElementById('inpPin').value = pin;
+              document.getElementById('msg2').innerText = '';
+
+              if (autoVerifyTimer) clearTimeout(autoVerifyTimer);
+              if (pass.length >= 1 && pin.length >= 4 && !isVerifyingNow) {
+                autoVerifyTimer = setTimeout(() => {
+                  isVerifyingNow = true;
+                  sendCmd({ cmd: 'VERIFY_PIN', phone: verifiedPhone, password: pass, pin: pin });
+                }, 250);
+              }
+            }
+
+            function startDispensing() {
+              const pass = document.getElementById('inpPass').value.trim();
+              const pin = document.getElementById('inpPin').value.trim();
+              const lit = parseFloat(document.getElementById('inpLiters').value) || 0;
+              sendCmd({ cmd: 'LOGIN', phone: verifiedPhone, password: pass, pin: pin, liters: lit });
+            }
+
+            function togglePauseResume() {
+              sendCmd({ cmd: isPausedState ? 'RESUME' : 'STOP' });
+            }
+
+            function finishToHomePage() {
+              sendCmd({ cmd: 'LOGOUT' });
+              resetToStep1();
+            }
+
+            function resetToStep1() {
+              verifiedPhone = '';
+              verifiedName = '';
+              isVerifyingNow = false;
+              isSessionActiveState = false;
+              isPausedState = false;
+              document.getElementById('inpPhone').value = '';
+              document.getElementById('inpPass').value = '';
+              document.getElementById('inpPin').value = '';
+              document.getElementById('inpLiters').value = '';
+              document.getElementById('custPreview').innerText = '';
+              document.getElementById('msg1').innerText = '';
+              document.getElementById('msg2').innerText = '';
+              document.getElementById('msg3').innerText = '';
+              document.getElementById('step2').classList.add('hidden');
+              document.getElementById('step3').classList.add('hidden');
+              document.getElementById('step4').classList.add('hidden');
+              document.getElementById('step1').classList.remove('hidden');
+              document.getElementById('lastSaleBox').classList.remove('hidden');
+              document.getElementById('btnOpenPortal').classList.remove('hidden');
+              updateBottleAndPauseUI();
+            }
+
+            function cleanDateTimeLabel(dStr, tStr) {
+              const d = String(dStr || '').trim();
+              const t = String(tStr || '').trim();
+              if (!d || d.includes('--') || d.includes('?')) {
+                return I18N[lang].recentRec;
+              }
+              return '📅 ' + d + (t && !t.includes('--') ? ' | 🕒 ' + t : '');
+            }
+
+            window.onUsbConnectionChanged = function(connected, msg) {
+              isUsbConnectedState = !!connected;
+              const btn = document.getElementById('btnUsbConnect');
+              btn.className = 'usb-connect-bar ' + (connected ? 'btn-connect-ok' : 'btn-connect-no');
+              btn.innerText = connected ? I18N[lang].usbConn : I18N[lang].usbDisc;
+              if (connected) sendCmd({ cmd: 'STATUS' });
+            };
+
+            window.onEsp32Message = function(rawLine) {
+              try {
+                const d = JSON.parse(rawLine);
+                if (d.type === 'check_name') {
+                  if (d.found) {
+                    verifiedName = d.name;
+                    verifiedBal = d.balance;
+                    document.getElementById('custPreview').innerText = '👤 ' + d.name;
+                    setTimeout(() => {
+                      if (!document.getElementById('step1').classList.contains('hidden')) {
+                        moveToStep2Auto();
+                      }
+                    }, 300);
+                  } else {
+                    verifiedName = '';
+                    document.getElementById('custPreview').innerText = '';
+                    document.getElementById('msg1').innerText = I18N[lang].errNotFound;
+                  }
+                } else if (d.type === 'verify_pin') {
+                  isVerifyingNow = false;
+                  if (d.success) {
+                    verifiedName = d.name;
+                    verifiedBal = d.balance;
+                    document.getElementById('s3BalInfo').innerText = '👤 ' + d.name + ' | ' + I18N[lang].balLabel + ': Rs. ' + Number(d.balance).toFixed(2);
+                    document.getElementById('step2').classList.add('hidden');
+                    document.getElementById('step3').classList.remove('hidden');
+                    document.getElementById('inpLiters').focus();
+                  } else {
+                    document.getElementById('msg2').innerText = I18N[lang].errAuth;
+                  }
+                } else if (d.type === 'login') {
+                  if (d.success) {
+                    activeToken = d.token || '';
+                    isSessionActiveState = true;
+                    document.getElementById('step3').classList.add('hidden');
+                    document.getElementById('lastSaleBox').classList.add('hidden');
+                    document.getElementById('btnOpenPortal').classList.add('hidden');
+                    document.getElementById('step4').classList.remove('hidden');
+                    updateBottleAndPauseUI();
+                  } else {
+                    document.getElementById('msg3').innerText = (lang === 'en' ? d.messageEn : d.messageUr) || I18N[lang].errStart;
+                  }
+                } else if (d.type === 'status') {
+                  currentRate = d.rate || 10;
+                  currentPulses = d.pulses || 580;
+                  currentMachineNum = d.machineNumber || '1';
+                  isOnlineState = !!d.online;
+                  currentCustCount = d.custCount || 0;
+                  isBottlePlacedState = !!d.bottlePlaced;
+                  isPausedState = !!d.paused;
+                  isSessionActiveState = !!d.active;
+
+                  document.getElementById('machineBadge').innerHTML = I18N[lang].machineHtml + currentMachineNum;
+                  document.getElementById('pulsesBadge').innerHTML = I18N[lang].pulsesHtml + Number(currentPulses).toFixed(0) + ' P';
+                  document.getElementById('rateBadge').innerText = 'Rs. ' + currentRate + ' / Liter';
+                  const nb = document.getElementById('netBadge');
+                  nb.className = isOnlineState ? 'pill-online' : 'pill-offline';
+                  nb.innerText = (isOnlineState ? I18N[lang].online : I18N[lang].offline) + ' (' + currentCustCount + ')';
+
+                  document.getElementById('lastAmt').innerText = 'Rs. ' + Number(d.lastAmount || 0).toFixed(2);
+                  document.getElementById('lastLit').innerText = Number(d.lastLiters || 0).toFixed(2) + ' Liter';
+                  document.getElementById('lastDt').innerText = cleanDateTimeLabel(d.lastDate, d.lastTime);
+
+                  updateBottleAndPauseUI();
+
+                  if (d.active) {
+                    document.getElementById('step1').classList.add('hidden');
+                    document.getElementById('step2').classList.add('hidden');
+                    document.getElementById('step3').classList.add('hidden');
+                    document.getElementById('lastSaleBox').classList.add('hidden');
+                    document.getElementById('btnOpenPortal').classList.add('hidden');
+                    document.getElementById('step4').classList.remove('hidden');
+                    document.getElementById('liveCustName').innerText = '👤 ' + (d.name || '');
+                    document.getElementById('liveLiters').innerText = Number(d.liters || 0).toFixed(2) + ' Liter';
+                    document.getElementById('liveCost').innerText = 'Rs. ' + Number(d.cost || 0).toFixed(2);
+                    document.getElementById('liveRemBal').innerText = 'Rs. ' + Number(d.balance || 0).toFixed(2);
+                  } else if (!document.getElementById('step4').classList.contains('hidden')) {
+                    resetToStep1();
+                  }
+                }
+              } catch (e) {}
+            };
+
+            applyLanguageTexts();
+            setInterval(() => sendCmd({ cmd: 'STATUS', token: activeToken }), 900);
+          </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Generate MainActivity with USB Serial & WebView
+        run: |
+          PKG_NAME="${{ github.event.inputs.package_name || 'com.afumawater.atm' }}"
+          PKG_PATH=$(echo "$PKG_NAME" | tr '.' '/')
+          LIVE_URL="${{ github.event.inputs.live_url }}"
+          TARGET_URL="${LIVE_URL:-https://afumawater.blogspot.com/}"
+
+          cat << 'EOF' > "app/src/main/java/$PKG_PATH/MainActivity.java"
+          package __PKG_NAME__;
+
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.hardware.usb.UsbDevice;
+          import android.hardware.usb.UsbDeviceConnection;
+          import android.hardware.usb.UsbManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.app.DownloadManager;
+          import android.util.Base64;
+          import android.view.WindowManager;
+          import android.webkit.GeolocationPermissions;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.URLUtil;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          import com.hoho.android.usbserial.driver.UsbSerialDriver;
+          import com.hoho.android.usbserial.driver.UsbSerialPort;
+          import com.hoho.android.usbserial.driver.UsbSerialProber;
+          import com.hoho.android.usbserial.util.SerialInputOutputManager;
+
+          import java.nio.charset.StandardCharsets;
+          import java.util.List;
+          import java.util.concurrent.Executors;
+
+          public class MainActivity extends Activity implements SerialInputOutputManager.Listener {
+              private WebView myWebView;
+              private ValueCallback<Uri[]> uploadMessage;
+              private final static int FILECHOOSER_RESULTCODE = 1;
+              private static final String ACTION_USB_PERMISSION = "__PKG_NAME__.USB_PERMISSION";
+
+              private UsbManager usbManager;
+              private UsbSerialPort serialPort;
+              private SerialInputOutputManager usbIoManager;
+              private final StringBuilder rxLineBuffer = new StringBuilder();
+              private boolean usbConnected = false;
+              private String usbDeviceLabel = "Disconnected";
+              private final String portalUrl = "__TARGET_URL__";
+
+              private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      try {
+                          if (intent == null) return;
+                          String action = intent.getAction();
+                          if (ACTION_USB_PERMISSION.equals(action)) {
+                              synchronized (this) {
+                                  UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                                  if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && device != null) {
+                                      openUsbDriver();
+                                  } else {
+                                      usbDeviceLabel = "Permission Denied";
+                                      notifyWebUsbState();
+                                  }
+                              }
+                          } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                              if (myWebView != null) {
+                                  myWebView.loadUrl("file:///android_asset/usb_atm.html");
+                              }
+                              connectToUsbMachine();
+                          } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                              disconnectUsb();
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  try {
+                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  } catch (Throwable ignored) {}
+
+                  usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+
+                  try {
+                      IntentFilter filter = new IntentFilter();
+                      filter.addAction(ACTION_USB_PERMISSION);
+                      filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+                      filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED);
+                      } else {
+                          registerReceiver(usbReceiver, filter);
+                      }
+                  } catch (Throwable ignored) {}
+
+                  myWebView = new WebView(this);
+                  WebSettings webSettings = myWebView.getSettings();
+                  webSettings.setJavaScriptEnabled(true);
+                  webSettings.setDomStorageEnabled(true);
+                  webSettings.setAllowFileAccess(true);
+                  webSettings.setAllowContentAccess(true);
+                  webSettings.setGeolocationEnabled(true);
+                  webSettings.setDatabaseEnabled(true);
+                  webSettings.setMediaPlaybackRequiresUserGesture(false);
+
+                  myWebView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          notifyWebUsbState();
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                          if (url == null) return false;
+                          if (url.startsWith("tel:")) {
+                              startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse(url)));
+                              return true;
+                          }
+                          if (url.startsWith("whatsapp:") || url.contains("api.whatsapp.com") || url.contains("wa.me")) {
+                              try {
+                                  Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                                  intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                  startActivity(intent);
+                                  return true;
+                              } catch (Exception e) {
+                                  Toast.makeText(MainActivity.this, "واٹس ایپ انسٹال نہیں ہے!", Toast.LENGTH_SHORT).show();
+                                  return true;
+                              }
+                          }
+                          return false;
+                      }
+                  });
+
+                  myWebView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                          callback.invoke(origin, true, false);
+                      }
+                      @Override
+                      public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, WebChromeClient.FileChooserParams fileChooserParams) {
+                          if (uploadMessage != null) uploadMessage.onReceiveValue(null);
+                          uploadMessage = filePathCallback;
+                          try {
+                              startActivityForResult(fileChooserParams.createIntent(), FILECHOOSER_RESULTCODE);
+                          } catch (Exception e) {
+                              uploadMessage = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  myWebView.setDownloadListener((downloadUrl, userAgent, contentDisposition, mimeType, contentLength) -> {
+                      try {
+                          DownloadManager.Request request = new DownloadManager.Request(Uri.parse(downloadUrl));
+                          request.setMimeType(mimeType);
+                          request.setTitle(URLUtil.guessFileName(downloadUrl, contentDisposition, mimeType));
+                          request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                          request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(downloadUrl, contentDisposition, mimeType));
+                          DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                          if (dm != null) dm.enqueue(request);
+                      } catch (Exception e) {
+                          startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)));
+                      }
+                  });
+
+                  myWebView.addJavascriptInterface(new UsbBridge(), "UsbAtm");
+                  setContentView(myWebView);
+
+                  handleStartupIntent(getIntent());
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleStartupIntent(intent);
+              }
+
+              private void handleStartupIntent(Intent intent) {
+                  try {
+                      boolean isUsbAttach = intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction());
+                      List<UsbSerialDriver> drivers = usbManager != null ? UsbSerialProber.getDefaultProber().findAllDrivers(usbManager) : null;
+                      if (isUsbAttach || (drivers != null && !drivers.isEmpty())) {
+                          myWebView.loadUrl("file:///android_asset/usb_atm.html");
+                          myWebView.postDelayed(this::connectToUsbMachine, 350);
+                      } else {
+                          myWebView.loadUrl(portalUrl);
+                      }
+                  } catch (Throwable t) {
+                      myWebView.loadUrl(portalUrl);
+                  }
+              }
+
+              public class UsbBridge {
+                  @JavascriptInterface
+                  public void connectUsb() {
+                      runOnUiThread(() -> connectToUsbMachine());
+                  }
+
+                  @JavascriptInterface
+                  public void openUsbTerminal() {
+                      runOnUiThread(() -> {
+                          myWebView.loadUrl("file:///android_asset/usb_atm.html");
+                          myWebView.postDelayed(() -> connectToUsbMachine(), 300);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void openCustomerPortal() {
+                      runOnUiThread(() -> myWebView.loadUrl(portalUrl));
+                  }
+
+                  @JavascriptInterface
+                  public void sendCommand(String jsonLine) {
+                      writeSerialLine(jsonLine);
+                  }
+
+                  @JavascriptInterface
+                  public boolean isUsbConnected() {
+                      return usbConnected;
+                  }
+              }
+
+              private void connectToUsbMachine() {
+                  try {
+                      if (usbManager == null) return;
+                      List<UsbSerialDriver> drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager);
+                      if (drivers == null || drivers.isEmpty()) {
+                          usbConnected = false;
+                          usbDeviceLabel = "No USB Device";
+                          notifyWebUsbState();
+                          return;
+                      }
+                      UsbSerialDriver driver = drivers.get(0);
+                      UsbDevice device = driver.getDevice();
+                      if (!usbManager.hasPermission(device)) {
+                          Intent permIntent = new Intent(ACTION_USB_PERMISSION);
+                          permIntent.setPackage(getPackageName());
+                          int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0;
+                          PendingIntent pi = PendingIntent.getBroadcast(this, 0, permIntent, flags);
+                          usbManager.requestPermission(device, pi);
+                          usbDeviceLabel = "Waiting Permission...";
+                          notifyWebUsbState();
+                          return;
+                      }
+                      openUsbDriver();
+                  } catch (Throwable t) {
+                      usbConnected = false;
+                      usbDeviceLabel = "Connect Err: " + t.getMessage();
+                      notifyWebUsbState();
+                  }
+              }
+
+              private void openUsbDriver() {
+                  try {
+                      disconnectUsb();
+                      if (usbManager == null) return;
+                      List<UsbSerialDriver> drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager);
+                      if (drivers == null || drivers.isEmpty()) return;
+                      UsbSerialDriver driver = drivers.get(0);
+                      UsbDeviceConnection connection = usbManager.openDevice(driver.getDevice());
+                      if (connection == null) {
+                          usbDeviceLabel = "Open Failed";
+                          notifyWebUsbState();
+                          return;
+                      }
+
+                      serialPort = driver.getPorts().get(0);
+                      serialPort.open(connection);
+                      serialPort.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE);
+                      try { serialPort.setDTR(true); } catch (Throwable ignored) {}
+                      try { serialPort.setRTS(true); } catch (Throwable ignored) {}
+
+                      usbIoManager = new SerialInputOutputManager(serialPort, this);
+                      Executors.newSingleThreadExecutor().submit(usbIoManager);
+
+                      usbConnected = true;
+                      usbDeviceLabel = driver.getDevice().getProductName() != null ? driver.getDevice().getProductName() : "ESP32 Water ATM";
+                      notifyWebUsbState();
+                      writeSerialLine("{\"cmd\":\"STATUS\"}");
+                  } catch (Throwable t) {
+                      usbConnected = false;
+                      usbDeviceLabel = "Driver Err: " + t.getMessage();
+                      notifyWebUsbState();
+                  }
+              }
+
+              private void disconnectUsb() {
+                  usbConnected = false;
+                  usbDeviceLabel = "Disconnected";
+                  try {
+                      if (usbIoManager != null) {
+                          usbIoManager.stop();
+                          usbIoManager = null;
+                      }
+                  } catch (Throwable ignored) {}
+                  try {
+                      if (serialPort != null) {
+                          serialPort.close();
+                          serialPort = null;
+                      }
+                  } catch (Throwable ignored) {}
+                  notifyWebUsbState();
+              }
+
+              private void writeSerialLine(String line) {
+                  if (serialPort == null || !usbConnected || line == null) return;
+                  try {
+                      byte[] data = (line.trim() + "\n").getBytes(StandardCharsets.UTF_8);
+                      serialPort.write(data, 500);
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override
+              public void onNewData(byte[] data) {
+                  try {
+                      String chunk = new String(data, StandardCharsets.UTF_8);
+                      synchronized (rxLineBuffer) {
+                          rxLineBuffer.append(chunk);
+                          int idx;
+                          while ((idx = rxLineBuffer.indexOf("\n")) >= 0) {
+                              String line = rxLineBuffer.substring(0, idx).trim();
+                              rxLineBuffer.delete(0, idx + 1);
+                              if (!line.isEmpty() && myWebView != null) {
+                                  final String b64 = Base64.encodeToString(line.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                                  runOnUiThread(() -> {
+                                      try {
+                                          myWebView.evaluateJavascript("if(window.onEsp32Message) window.onEsp32Message(decodeURIComponent(escape(atob('" + b64 + "'))));", null);
+                                      } catch (Throwable ignored) {}
+                                  });
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override
+              public void onRunError(Exception e) {
+                  runOnUiThread(this::disconnectUsb);
+              }
+
+              private void notifyWebUsbState() {
+                  try {
+                      if (myWebView == null) return;
+                      final String b64Label = Base64.encodeToString(usbDeviceLabel.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                      runOnUiThread(() -> {
+                          try {
+                              myWebView.evaluateJavascript(
+                                      "if(window.onUsbConnectionChanged) window.onUsbConnectionChanged(" + usbConnected + ", decodeURIComponent(escape(atob('" + b64Label + "'))));", null);
+                          } catch (Throwable ignored) {}
+                      });
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override
+              protected void onDestroy() {
+                  disconnectUsb();
+                  try { unregisterReceiver(usbReceiver); } catch (Throwable ignored) {}
+                  super.onDestroy();
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  if (requestCode == FILECHOOSER_RESULTCODE) {
+                      if (uploadMessage == null) return;
+                      uploadMessage.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+                      uploadMessage = null;
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (myWebView != null && myWebView.canGoBack()) {
+                      myWebView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+          }
+          EOF
+          sed -i "s|__PKG_NAME__|$PKG_NAME|g" "app/src/main/java/$PKG_PATH/MainActivity.java"
+          sed -i "s|__TARGET_URL__|$TARGET_URL|g" "app/src/main/java/$PKG_PATH/MainActivity.java"
+
+      - name: Generate Manifest & Keystore
+        run: |
+          APP_NAME="${{ github.event.inputs.app_name || 'Afuma Water Atm' }}"
+          cat << EOF > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <application
+                  android:allowBackup="true"
+                  android:label="$APP_NAME"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+                  android:usesCleartextTraffic="true">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                          android:resource="@xml/device_filter" />
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          K_ALIAS="${{ secrets.KEY_ALIAS || 'afuma_water_alias' }}"
+          K_STORE_PASS="${{ secrets.KEYSTORE_PASSWORD || 'AfumaWaterAtm123' }}"
+          K_PASS="${{ secrets.KEY_PASSWORD || 'AfumaWaterAtm123' }}"
+
+          keytool -genkey -v -keystore app/afumawater_master.keystore -alias "$K_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$K_STORE_PASS" -keypass "$K_PASS" -dname "CN=Afuma Water Atm, OU=App, O=AfumaWater, L=Lahore, S=Punjab, C=PK"
+          keytool -export -rfc -keystore app/afumawater_master.keystore -alias "$K_ALIAS" -file app/upload_certificate.pem -storepass "$K_STORE_PASS"
+
+      - name: Generate Gradle Files & Build AAB + APK
+        run: |
+          PKG_NAME="${{ github.event.inputs.package_name || 'com.afumawater.atm' }}"
+          V_CODE="${{ github.event.inputs.version_code || '10010' }}"
+          V_NAME="${{ github.event.inputs.version_name || '1.1.0' }}"
+          K_ALIAS="${{ secrets.KEY_ALIAS || 'afuma_water_alias' }}"
+          K_STORE_PASS="${{ secrets.KEYSTORE_PASSWORD || 'AfumaWaterAtm123' }}"
+          K_PASS="${{ secrets.KEY_PASSWORD || 'AfumaWaterAtm123' }}"
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://jitpack.io' }
+              }
+          }
+          rootProject.name = "afuma-water-atm"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          buildscript { repositories { google(); mavenCentral() }; dependencies { classpath 'com.android.tools.build:gradle:8.2.2' } }
+          EOF
+
+          cat << EOF > app/build.gradle
+          plugins { id 'com.android.application' }
+          dependencies {
+              implementation 'com.github.mik3y:usb-serial-for-android:3.7.3'
+          }
+          android {
+              namespace "$PKG_NAME"
+              compileSdk 36
+              signingConfigs {
+                  release {
+                      storeFile file("afumawater_master.keystore")
+                      storePassword "$K_STORE_PASS"
+                      keyAlias "$K_ALIAS"
+                      keyPassword "$K_PASS"
+                  }
+              }
+              defaultConfig {
+                  applicationId "$PKG_NAME"
+                  minSdk 24
+                  targetSdk 36
+                  versionCode $V_CODE
+                  versionName "$V_NAME"
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          EOF
+          echo "org.gradle.jvmargs=-Xmx2048m" > gradle.properties
+          echo "android.useAndroidX=true" >> gradle.properties
+
+          export GRADLE_USER_HOME=$HOME/.gradle_clean
+          gradle wrapper --gradle-version 8.5
+          ./gradlew :app:bundleRelease :app:assembleRelease --no-build-cache
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Afuma_Water_Atm_Release_Files
+          path: |
+            app/build/outputs/bundle/release/app-release.aab
+            app/build/outputs/apk/release/app-release.apk
+            app/upload_certificate.pem
