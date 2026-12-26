@@ -51,7 +51,7 @@ unsigned long lastSyncTime      = 0;
 unsigned long lastUsbStreamTime = 0;
 uint8_t firstBootSyncDone       = 0;
 
-const unsigned long SYNC_INTERVAL_MS = 10800000UL;
+const unsigned long SYNC_INTERVAL_MS = 600000UL;
 
 float mainPPL      = 450.0;
 float liter19PPL   = 450.0;
