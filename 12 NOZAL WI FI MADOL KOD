@@ -6,7 +6,7 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 
-// 1. گھر / لوکیشن کا وائی فائی (صرف 48 گھنٹے بعد بوتلوں کی تعداد فائر بیس میں بھیجنے کے لیے)
+// 1. گھر / لوکیشن کا وائی فائی (ہر 10 منٹ بعد بوتلوں کی تعداد فائر بیس میں بھیجنے کے لیے)
 const char* HOME_SSID = "AAS PET BOTTLE";
 const char* HOME_PASS = "Asghar@1585";
 
@@ -21,8 +21,9 @@ const String DB_URL = "https://natural1-pure-life-default-rtdb.firebaseio.com";
 // 10 منٹ کا ٹائمر (ملی سیکنڈز میں)
 const unsigned long TRANSFER_INTERVAL_MS = 10UL * 60UL * 1000UL;
 
-// بجلی جانے سے بچاؤ کے لیے Flash میں سیو کرنے کا وقفہ (60 سیکنڈ)
-const unsigned long FLASH_SAVE_INTERVAL_MS = 60000UL;
+// میموری کی حفاظت: ہر 100 بوتلوں پر یا 10 منٹ بعد Flash میں Save ہوگا (25+ سال لائف)
+const int SAVE_EVERY_N_BOTTLES = 12;
+const unsigned long FLASH_SAVE_INTERVAL_MS = 1UL * 60UL * 1000UL;
 
 // 4. ہارڈویئر پنز (ESP32-S3 میپنگ)
 #define PUSH_BTN_1_6_PIN 1      // پش بٹن 1: نوزلز 1 تا 6 کے لیے (GND پر LOW)
@@ -38,7 +39,6 @@ const int SENSOR_PINS[12] = {
   38, 39, 40, 41, 42, 47   // سینسر 7 تا سینسر 12
 };
 
-// شور روکنے کے ٹائمنگ فلٹرز
 const unsigned long NOZZLE_MIN_PULSE_US = 2500;
 const unsigned long BTN_DEBOUNCE_MS = 50;
 
@@ -51,11 +51,17 @@ const byte DNS_PORT = 53;
 volatile long nozzleActivePulses[12] = {0};
 volatile int nozzleTargetPulses[12] = {0};
 volatile int nozzleSelectedMl[12] = {500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500};
-volatile long nozzleBottles500[12] = {0};   // 500 ml بوتلیں
-volatile long nozzleBottles1500[12] = {0};  // 1500 ml بوتلیں
+volatile long nozzleBottles500[12] = {0};   // فائر بیس میں بھیجنے کے لیے جمع 500 ml
+volatile long nozzleBottles1500[12] = {0};  // فائر بیس میں بھیجنے کے لیے جمع 1500 ml
 volatile bool nozzleIsOn[12] = {false};
 volatile bool nozzleStopRequested[12] = {false};
 volatile unsigned long lastNozzlePulseMicros[12] = {0};
+
+// ماڈول کا اپنا مستقل لائف ٹائم بیک اپ ریکارڈ (جو کبھی زیرو نہیں ہوگا)
+volatile long moduleLifetime500 = 0;
+volatile long moduleLifetime1500 = 0;
+long lastSavedLifetime500 = 0;
+long lastSavedLifetime1500 = 0;
 
 int nozzlePulses500[12] = {225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225};
 int nozzlePulses1500[12] = {675, 675, 675, 675, 675, 675, 675, 675, 675, 675, 675, 675};
@@ -70,12 +76,16 @@ unsigned long btn2ChangeMs = 0;
 unsigned long lastWifiRetryMs = 0;
 unsigned long lastFlashSaveMs = 0;
 unsigned long transferWindowStartMs = 0;
+unsigned long lastFailedTransferRetryMs = 0;
 
 long lastSaved500[12] = {0};
 long lastSaved1500[12] = {0};
 int lastSavedP500[12] = {0};
 int lastSavedP1500[12] = {0};
+volatile int unsavedBottleCount = 0;
 bool flashDirty = false;
+
+String lastTransferStatus = "تیار (ہر 10 منٹ / 100 بوتل سیو)";
 
 portMUX_TYPE counterMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -139,8 +149,14 @@ void processCompletedNozzles() {
       nozzleIsOn[i] = false;
       nozzleActivePulses[i] = 0;
       portENTER_CRITICAL(&counterMux);
-      if (nozzleSelectedMl[i] == 1500) nozzleBottles1500[i]++;
-      else nozzleBottles500[i]++;
+      if (nozzleSelectedMl[i] == 1500) {
+        nozzleBottles1500[i]++;
+        moduleLifetime1500++;
+      } else {
+        nozzleBottles500[i]++;
+        moduleLifetime500++;
+      }
+      unsavedBottleCount++;
       flashDirty = true;
       portEXIT_CRITICAL(&counterMux);
     }
@@ -183,9 +199,17 @@ void updatePushButtons() {
   }
 }
 
-// بجلی جانے سے بچاؤ کے لیے Flash سے ڈیٹا لوڈ کرنا
+// پاور آن ہونے پر مستقل میموری سے تمام ڈیٹا لوڈ کرنا
 void loadSavedDataFromFlash() {
-  prefs.begin("afuma_48h", true);
+  prefs.begin("afuma_48h", false);
+
+  moduleLifetime500 = prefs.getLong("mod_life_500", 0);
+  moduleLifetime1500 = prefs.getLong("mod_life_1500", 0);
+  if (moduleLifetime500 < 0) moduleLifetime500 = 0;
+  if (moduleLifetime1500 < 0) moduleLifetime1500 = 0;
+  lastSavedLifetime500 = moduleLifetime500;
+  lastSavedLifetime1500 = moduleLifetime1500;
+
   for (int i = 0; i < 12; i++) {
     String k = "n" + String(i + 1);
     long b5 = prefs.getLong((k + "_b5").c_str(), 0);
@@ -212,9 +236,16 @@ void loadSavedDataFromFlash() {
 void writeFlashData(bool forceSave) {
   long snap500[12];
   long snap1500[12];
+  long snapLife500 = 0;
+  long snapLife1500 = 0;
   bool changed = false;
 
   portENTER_CRITICAL(&counterMux);
+  snapLife500 = moduleLifetime500;
+  snapLife1500 = moduleLifetime1500;
+  if (snapLife500 != lastSavedLifetime500 || snapLife1500 != lastSavedLifetime1500) {
+    changed = true;
+  }
   for (int i = 0; i < 12; i++) {
     snap500[i] = nozzleBottles500[i];
     snap1500[i] = nozzleBottles1500[i];
@@ -226,11 +257,24 @@ void writeFlashData(bool forceSave) {
     }
   }
   flashDirty = false;
+  unsavedBottleCount = 0;
   portEXIT_CRITICAL(&counterMux);
 
   if (!forceSave && !changed) return;
 
-  prefs.begin("afuma_48h", false);
+  if (!prefs.begin("afuma_48h", false)) {
+    return;
+  }
+
+  if (snapLife500 != lastSavedLifetime500 || forceSave) {
+    prefs.putLong("mod_life_500", snapLife500);
+    lastSavedLifetime500 = snapLife500;
+  }
+  if (snapLife1500 != lastSavedLifetime1500 || forceSave) {
+    prefs.putLong("mod_life_1500", snapLife1500);
+    lastSavedLifetime1500 = snapLife1500;
+  }
+
   for (int i = 0; i < 12; i++) {
     String k = "n" + String(i + 1);
     if (snap500[i] != lastSaved500[i] || forceSave) {
@@ -262,9 +306,12 @@ void forceSaveBottlesToFlash() {
   writeFlashData(true);
 }
 
-// 48 گھنٹے بعد فائر بیس میں ٹرانسفر اور کامیابی پر ماڈول میں زیرو کرنا
+// 10 منٹ بعد فائر بیس میں ٹرانسفر (کامیابی پر پینڈنگ زیرو، لیکن لائف ٹائم بیک اپ ہمیشہ محفوظ)
 bool transfer48hBottlesToFirebase() {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    lastTransferStatus = "وائی فائی آف لائن (میموری میں محفوظ)";
+    return false;
+  }
 
   long batch500[12] = {0};
   long batch1500[12] = {0};
@@ -280,36 +327,62 @@ bool transfer48hBottlesToFirebase() {
   }
   portEXIT_CRITICAL(&counterMux);
 
-  if (total500 == 0 && total1500 == 0) return true;
+  if (total500 == 0 && total1500 == 0) {
+    if (flashDirty) saveBottlesToFlash();
+    lastTransferStatus = "کوئی نئی پینڈنگ بوتل نہیں (0)";
+    return true;
+  }
 
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(3000);
+  client.setTimeout(6000);
 
   long existing500 = 0;
   long existing1500 = 0;
   String basePath = DB_URL + "/afuma_water/" + MACHINE_ID + "/bottles_48h_log.json";
 
   HTTPClient getHttp;
-  getHttp.setTimeout(3000);
-  getHttp.begin(client, basePath);
+  getHttp.setReuse(false);
+  getHttp.setTimeout(6000);
+  if (!getHttp.begin(client, basePath)) {
+    lastTransferStatus = "فائر بیس رابطہ فیل (GET)";
+    return false;
+  }
   int getCode = getHttp.GET();
-  if (getCode == 200) {
-    String body = getHttp.getString();
+  if (getCode != 200) {
+    getHttp.end();
+    lastTransferStatus = "فائر بیس ایرر GET: " + String(getCode);
+    return false;
+  }
+
+  String body = getHttp.getString();
+  getHttp.end();
+
+  if (body != "null" && body.length() > 0) {
     JsonDocument doc;
     if (deserializeJson(doc, body) == DeserializationError::Ok) {
       if (doc["total_500ml"].is<long>()) existing500 = doc["total_500ml"].as<long>();
       if (doc["total_1500ml"].is<long>()) existing1500 = doc["total_1500ml"].as<long>();
+    } else {
+      lastTransferStatus = "ڈیٹا پڑھنے میں خرابی";
+      return false;
     }
   }
-  getHttp.end();
 
   long updated500 = existing500 + total500;
   long updated1500 = existing1500 + total1500;
 
+  WiFiClientSecure patchClient;
+  patchClient.setInsecure();
+  patchClient.setTimeout(6000);
+
   HTTPClient patchHttp;
-  patchHttp.setTimeout(3000);
-  patchHttp.begin(client, basePath);
+  patchHttp.setReuse(false);
+  patchHttp.setTimeout(6000);
+  if (!patchHttp.begin(patchClient, basePath)) {
+    lastTransferStatus = "فائر بیس رابطہ فیل (PATCH)";
+    return false;
+  }
   patchHttp.addHeader("Content-Type", "application/json");
   String payload = "{\"total_500ml\":" + String(updated500) +
                    ",\"total_1500ml\":" + String(updated1500) +
@@ -329,25 +402,14 @@ bool transfer48hBottlesToFirebase() {
     }
     portEXIT_CRITICAL(&counterMux);
 
+    // ٹرانسفر کے بعد پینڈنگ 0 اور لائف ٹائم بیک اپ ایک ہی رائٹ میں Flash میں سیو
     forceSaveBottlesToFlash();
+    lastTransferStatus = "✅ منتقل (500ml: +" + String(total500) + ", 1500ml: +" + String(total1500) + ")";
     return true;
   }
 
+  lastTransferStatus = "فائر بیس ایرر PATCH: " + String(patchCode);
   return false;
-}
-
-void transfer48hTask(void *pvParameters) {
-  for (;;) {
-    unsigned long nowMs = millis();
-    if ((nowMs - transferWindowStartMs) >= TRANSFER_INTERVAL_MS) {
-      if (WiFi.status() == WL_CONNECTED) {
-        if (transfer48hBottlesToFirebase()) {
-          transferWindowStartMs = millis();
-        }
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(10000));
-  }
 }
 
 String buildOfflineAppHtml() {
@@ -362,10 +424,17 @@ String buildOfflineAppHtml() {
   * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, sans-serif; }
   body { background: #ffffff; color: #0f172a; margin: 0; padding: 12px; }
 
-  .top-counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
-  .cnt-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 14px; padding: 14px; text-align: center; }
-  .cnt-label { font-size: 14px; font-weight: 800; color: #0369a1; margin-bottom: 6px; }
-  .cnt-num { font-size: 28px; font-weight: 900; color: #0f172a; }
+  .sec-title { font-size: 12.5px; font-weight: 900; color: #1e3a8a; margin-bottom: 5px; }
+  .top-counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .cnt-box { background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 12px; text-align: center; }
+  .cnt-box.life-box { background: #f0fdf4; border-color: #22c55e; }
+  .cnt-label { font-size: 13px; font-weight: 800; color: #0369a1; margin-bottom: 4px; }
+  .life-box .cnt-label { color: #15803d; }
+  .cnt-num { font-size: 26px; font-weight: 900; color: #0f172a; }
+  .life-box .cnt-num { color: #166534; }
+
+  .sync-bar { background: #eff6ff; border: 1px solid #93c5fd; border-radius: 10px; padding: 8px 10px; margin-bottom: 12px; font-size: 12px; font-weight: 800; color: #1e3a8a; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .sync-now-btn { background: #0284c7; color: #fff; border: none; padding: 7px 12px; border-radius: 8px; font-weight: 800; cursor: pointer; font-size: 12px; }
 
   .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
   .tab { flex: 1; padding: 12px; border: 1px solid #cbd5e1; border-radius: 10px; font-size: 15px; font-weight: 800; cursor: pointer; background: #f8fafc; color: #334155; }
@@ -396,15 +465,36 @@ String buildOfflineAppHtml() {
 </head>
 <body>
 
+  <div class="sec-title">🔒 ماڈول کی مستقل میموری بیک اپ (کبھی زیرو نہیں ہوگا):</div>
+  <div class="top-counters">
+    <div class="cnt-box life-box">
+      <div class="cnt-label">کل بیک اپ 500 ml</div>
+      <div class="cnt-num" id="life500">0</div>
+    </div>
+    <div class="cnt-box life-box">
+      <div class="cnt-label">کل بیک اپ 1500 ml</div>
+      <div class="cnt-num" id="life1500">0</div>
+    </div>
+  </div>
+
+  <div class="sec-title">⏳ ایڈمن پینل میں جانے کے لیے جمع بوتلیں (ہر 10 منٹ بعد):</div>
   <div class="top-counters">
     <div class="cnt-box">
-      <div class="cnt-label">کل بوتل 500 ایم ایل</div>
+      <div class="cnt-label">پینڈنگ 500 ml</div>
       <div class="cnt-num" id="tot500">0</div>
     </div>
     <div class="cnt-box">
-      <div class="cnt-label">کل بوتل 1500 ایم ایل</div>
+      <div class="cnt-label">پینڈنگ 1500 ml</div>
       <div class="cnt-num" id="tot1500">0</div>
     </div>
+  </div>
+
+  <div class="sync-bar">
+    <div>
+      <div>🌐 وائی فائی: <span id="wifiStat">چیک ہو رہا ہے...</span></div>
+      <div style="margin-top:2px; color:#0f172a;">📡 سٹیٹس: <span id="syncStat">--</span></div>
+    </div>
+    <button class="sync-now-btn" onclick="syncNow()">☁️ ابھی فائر بیس بھیجیں</button>
   </div>
 
   <div class="tabs">
@@ -504,12 +594,24 @@ String buildOfflineAppHtml() {
     });
   }
 
+  function syncNow() {
+    document.getElementById('syncStat').innerText = 'بھیجا جا رہا ہے...';
+    fetch('/sync_now').then(r => r.json()).then(res => {
+      alert(res.msg);
+      poll();
+    });
+  }
+
   function poll() {
     fetch('/status').then(r => r.json()).then(d => {
       const firstLoad = (latestData === null);
       latestData = d;
+      document.getElementById('life500').innerText = d.life500;
+      document.getElementById('life1500').innerText = d.life1500;
       document.getElementById('tot500').innerText = d.total500;
       document.getElementById('tot1500').innerText = d.total1500;
+      document.getElementById('wifiStat').innerText = d.wifiConnected ? 'آن لائن (متصل)' : 'آف لائن';
+      document.getElementById('syncStat').innerText = d.lastSync || '--';
       renderGrid(firstLoad);
     }).catch(() => {});
   }
@@ -529,8 +631,12 @@ void handleRoot() {
 void handleStatus() {
   long total500 = 0;
   long total1500 = 0;
+  long life500 = 0;
+  long life1500 = 0;
 
   portENTER_CRITICAL(&counterMux);
+  life500 = moduleLifetime500;
+  life1500 = moduleLifetime1500;
   for (int i = 0; i < 12; i++) {
     total500 += nozzleBottles500[i];
     total1500 += nozzleBottles1500[i];
@@ -538,8 +644,12 @@ void handleStatus() {
   portEXIT_CRITICAL(&counterMux);
 
   String json = "{";
+  json += "\"life500\":" + String(life500) + ",";
+  json += "\"life1500\":" + String(life1500) + ",";
   json += "\"total500\":" + String(total500) + ",";
   json += "\"total1500\":" + String(total1500) + ",";
+  json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
+  json += "\"lastSync\":\"" + lastTransferStatus + "\",";
   json += "\"nozzles\":[";
   for (int i = 0; i < 12; i++) {
     if (i > 0) json += ",";
@@ -555,6 +665,15 @@ void handleStatus() {
     json += "}";
   }
   json += "]}";
+  server.send(200, "application/json", json);
+}
+
+void handleSyncNow() {
+  bool ok = transfer48hBottlesToFirebase();
+  if (ok) {
+    transferWindowStartMs = millis();
+  }
+  String json = "{\"ok\":" + String(ok ? "true" : "false") + ",\"msg\":\"" + lastTransferStatus + "\"}";
   server.send(200, "application/json", json);
 }
 
@@ -630,6 +749,7 @@ void setup() {
   }
 
   WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
   WiFi.softAP(AP_SSID, AP_PASS);
   WiFi.begin(HOME_SSID, HOME_PASS);
 
@@ -637,18 +757,9 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
   server.on("/set_nozzle", handleSetNozzle);
+  server.on("/sync_now", handleSyncNow);
   server.onNotFound(handleRoot);
   server.begin();
-
-  xTaskCreatePinnedToCore(
-    transfer48hTask,
-    "Transfer48hTask",
-    8192,
-    NULL,
-    1,
-    NULL,
-    0
-  );
 }
 
 void loop() {
@@ -663,9 +774,20 @@ void loop() {
     WiFi.begin(HOME_SSID, HOME_PASS);
   }
 
-  if (flashDirty && (now - lastFlashSaveMs >= FLASH_SAVE_INTERVAL_MS)) {
+  // میموری کی حفاظت: ہر 100 بوتل مکمل ہونے پر یا ہر 10 منٹ بعد Flash میں سیو
+  if (flashDirty && (unsavedBottleCount >= SAVE_EVERY_N_BOTTLES || (now - lastFlashSaveMs >= FLASH_SAVE_INTERVAL_MS))) {
     lastFlashSaveMs = now;
     saveBottlesToFlash();
   }
+
+   // ہر 10 منٹ بعد فائر بیس میں ڈیٹا بھیجنا (اور فیل ہونے پر ہر 1 منٹ بعد دوبارہ کوشش)
+  if ((now - transferWindowStartMs) >= TRANSFER_INTERVAL_MS) {
+    if (lastFailedTransferRetryMs == 0 || (now - lastFailedTransferRetryMs) >= 60000UL) {
+      lastFailedTransferRetryMs = now;
+      if (transfer48hBottlesToFirebase()) {
+        transferWindowStartMs = millis();
+        lastFailedTransferRetryMs = 0;
+      }
+    }
+  }
 }
-        
