@@ -18,8 +18,8 @@ const char* AP_PASS = "Usman@9215";
 const String MACHINE_ID = "machine_01";
 const String DB_URL = "https://natural1-pure-life-default-rtdb.firebaseio.com";
 
-// 6 گھنٹے کا ٹائمر (ملی سیکنڈز میں)
-const unsigned long TRANSFER_INTERVAL_MS = 6UL * 3600UL * 1000UL;
+// 10 منٹ کا ٹائمر (ملی سیکنڈز میں)
+const unsigned long TRANSFER_INTERVAL_MS = 10UL * 60UL * 1000UL;
 
 // بجلی جانے سے بچاؤ کے لیے Flash میں سیو کرنے کا وقفہ (60 سیکنڈ)
 const unsigned long FLASH_SAVE_INTERVAL_MS = 60000UL;
