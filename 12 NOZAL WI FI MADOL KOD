@@ -6,7 +6,7 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 
-// 1. گھر / لوکیشن کا وائی فائی (ہر 10 منٹ بعد بوتلوں کی تعداد فائر بیس میں بھیجنے کے لیے)
+// 1. گھر / لوکیشن کا وائی فائی (ہر 10 منٹ بعد ڈیٹا فائر بیس میں بھیجنے کے لیے)
 const char* HOME_SSID = "AAS PET BOTTLE";
 const char* HOME_PASS = "Asghar@1585";
 
@@ -21,7 +21,7 @@ const String DB_URL = "https://natural1-pure-life-default-rtdb.firebaseio.com";
 // 10 منٹ کا ٹائمر (ملی سیکنڈز میں)
 const unsigned long TRANSFER_INTERVAL_MS = 10UL * 60UL * 1000UL;
 
-// میموری کی حفاظت: ہر 100 بوتلوں پر یا 10 منٹ بعد Flash میں Save ہوگا (25+ سال لائف)
+// میموری کی حفاظت: ہر 12 یونٹس پر یا 1 منٹ بعد Flash میں Save ہوگا
 const int SAVE_EVERY_N_BOTTLES = 12;
 const unsigned long FLASH_SAVE_INTERVAL_MS = 1UL * 60UL * 1000UL;
 
@@ -29,14 +29,22 @@ const unsigned long FLASH_SAVE_INTERVAL_MS = 1UL * 60UL * 1000UL;
 #define PUSH_BTN_1_6_PIN 1      // پش بٹن 1: نوزلز 1 تا 6 کے لیے (GND پر LOW)
 #define PUSH_BTN_7_12_PIN 2     // پش بٹن 2: نوزلز 7 تا 12 کے لیے (GND پر LOW)
 
+// 19 لیٹر اور واشنگ فلو سینسر پنز
+#define FLOW_19L_PIN 3          // 19 لیٹر فلو سینسر پن: 3
+#define FLOW_WASH_PIN 46        // واشنگ فلو سینسر پن: 46
+
+// 19 لیٹر اور واشنگ سینسر کے لیے 1 لیٹر کی ڈیفالٹ پلسز (ویب پیج سے تبدیل ہو سکتی ہیں)
+volatile int pulsesPerLiter19L = 450;
+volatile int pulsesPerLiterWash = 450;
+
 const int VALVE_PINS[12] = {
-  4, 5, 6, 7, 8, 9,        // وال 1 تا وال 6
-  10, 11, 12, 13, 14, 15   // وال 7 تا وال 12
+  4, 5, 6, 7, 8, 9,        // والو 1 تا والو 6
+  10, 11, 12, 13, 14, 15   // والو 7 تا والو 12
 };
 
 const int SENSOR_PINS[12] = {
-  17, 18, 21, 35, 36, 37,  // سینسر 1 تا سینسر 6
-  38, 39, 40, 41, 42, 47   // سینسر 7 تا سینسر 12
+  17, 18, 21, 35, 36, 37,  // فلو سینسر 1 تا فلو سینسر 6
+  38, 39, 40, 41, 42, 47   // فلو سینسر 7 تا فلو سینسر 12
 };
 
 const unsigned long NOZZLE_MIN_PULSE_US = 2500;
@@ -51,11 +59,26 @@ const byte DNS_PORT = 53;
 volatile long nozzleActivePulses[12] = {0};
 volatile int nozzleTargetPulses[12] = {0};
 volatile int nozzleSelectedMl[12] = {500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500};
-volatile long nozzleBottles500[12] = {0};   // فائر بیس میں بھیجنے کے لیے جمع 500 ml
-volatile long nozzleBottles1500[12] = {0};  // فائر بیس میں بھیجنے کے لیے جمع 1500 ml
+volatile long nozzleBottles500[12] = {0};
+volatile long nozzleBottles1500[12] = {0};
 volatile bool nozzleIsOn[12] = {false};
 volatile bool nozzleStopRequested[12] = {false};
 volatile unsigned long lastNozzlePulseMicros[12] = {0};
+
+// نئے دو فلو سینسرز کا ڈیٹا (پلسز کی صورت میں تاکہ پوائنٹ کے ساتھ درست حساب رہے)
+volatile long pending19LPulses = 0;
+volatile long lifetime19LPulses = 0;
+volatile unsigned long last19LPulseMicros = 0;
+long lastSavedLifetime19LPulses = 0;
+long lastSavedPending19LPulses = 0;
+int lastSavedPpl19L = 450;
+
+volatile long pendingWashPulses = 0;
+volatile long lifetimeWashPulses = 0;
+volatile unsigned long lastWashPulseMicros = 0;
+long lastSavedLifetimeWashPulses = 0;
+long lastSavedPendingWashPulses = 0;
+int lastSavedPplWash = 450;
 
 // ماڈول کا اپنا مستقل لائف ٹائم بیک اپ ریکارڈ (جو کبھی زیرو نہیں ہوگا)
 volatile long moduleLifetime500 = 0;
@@ -83,9 +106,9 @@ long lastSaved1500[12] = {0};
 int lastSavedP500[12] = {0};
 int lastSavedP1500[12] = {0};
 volatile int unsavedBottleCount = 0;
-bool flashDirty = false;
+volatile bool flashDirty = false;
 
-String lastTransferStatus = "تیار (ہر 10 منٹ / 100 بوتل سیو)";
+String lastTransferStatus = "تیار (ہر 10 منٹ بعد سیو)";
 
 portMUX_TYPE counterMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -125,6 +148,36 @@ void IRAM_ATTR handleNozzlePulse(int idx) {
       nozzleIsOn[idx] = false;
       digitalWrite(VALVE_PINS[idx], HIGH);
     }
+  }
+}
+
+// 19 لیٹر فلو سینسر انٹرپٹ (Pin 3) - ہر پلس پر پوائنٹ اپڈیٹ ہوگا
+void IRAM_ATTR isrFlow19L() {
+  unsigned long nowUs = micros();
+  if ((nowUs - last19LPulseMicros) < NOZZLE_MIN_PULSE_US) return;
+  if (digitalRead(FLOW_19L_PIN) != LOW) return;
+  last19LPulseMicros = nowUs;
+
+  pending19LPulses++;
+  lifetime19LPulses++;
+  flashDirty = true;
+  if (pulsesPerLiter19L > 0 && (pending19LPulses % pulsesPerLiter19L) == 0) {
+    unsavedBottleCount++;
+  }
+}
+
+// واشنگ فلو سینسر انٹرپٹ (Pin 46) - ہر پلس پر پوائنٹ اپڈیٹ ہوگا
+void IRAM_ATTR isrFlowWash() {
+  unsigned long nowUs = micros();
+  if ((nowUs - lastWashPulseMicros) < NOZZLE_MIN_PULSE_US) return;
+  if (digitalRead(FLOW_WASH_PIN) != LOW) return;
+  lastWashPulseMicros = nowUs;
+
+  pendingWashPulses++;
+  lifetimeWashPulses++;
+  flashDirty = true;
+  if (pulsesPerLiterWash > 0 && (pendingWashPulses % pulsesPerLiterWash) == 0) {
+    unsavedBottleCount++;
   }
 }
 
@@ -210,6 +263,28 @@ void loadSavedDataFromFlash() {
   lastSavedLifetime500 = moduleLifetime500;
   lastSavedLifetime1500 = moduleLifetime1500;
 
+  // 19 لیٹر اور واشنگ پلسز اور کیلیبریشن لوڈ کرنا
+  int p19 = prefs.getInt("ppl_19l", 450);
+  int pWash = prefs.getInt("ppl_wash", 450);
+  pulsesPerLiter19L = (p19 > 0) ? p19 : 450;
+  pulsesPerLiterWash = (pWash > 0) ? pWash : 450;
+  lastSavedPpl19L = pulsesPerLiter19L;
+  lastSavedPplWash = pulsesPerLiterWash;
+
+  lifetime19LPulses = prefs.getLong("life_19l_p", 0);
+  pending19LPulses = prefs.getLong("pend_19l_p", 0);
+  if (lifetime19LPulses < 0) lifetime19LPulses = 0;
+  if (pending19LPulses < 0) pending19LPulses = 0;
+  lastSavedLifetime19LPulses = lifetime19LPulses;
+  lastSavedPending19LPulses = pending19LPulses;
+
+  lifetimeWashPulses = prefs.getLong("life_wash_p", 0);
+  pendingWashPulses = prefs.getLong("pend_wash_p", 0);
+  if (lifetimeWashPulses < 0) lifetimeWashPulses = 0;
+  if (pendingWashPulses < 0) pendingWashPulses = 0;
+  lastSavedLifetimeWashPulses = lifetimeWashPulses;
+  lastSavedPendingWashPulses = pendingWashPulses;
+
   for (int i = 0; i < 12; i++) {
     String k = "n" + String(i + 1);
     long b5 = prefs.getLong((k + "_b5").c_str(), 0);
@@ -238,14 +313,28 @@ void writeFlashData(bool forceSave) {
   long snap1500[12];
   long snapLife500 = 0;
   long snapLife1500 = 0;
+  long snapLife19LP = 0, snapPend19LP = 0;
+  long snapLifeWashP = 0, snapPendWashP = 0;
+  int snapPpl19L = 450, snapPplWash = 450;
   bool changed = false;
 
   portENTER_CRITICAL(&counterMux);
   snapLife500 = moduleLifetime500;
   snapLife1500 = moduleLifetime1500;
-  if (snapLife500 != lastSavedLifetime500 || snapLife1500 != lastSavedLifetime1500) {
+  snapLife19LP = lifetime19LPulses;
+  snapPend19LP = pending19LPulses;
+  snapLifeWashP = lifetimeWashPulses;
+  snapPendWashP = pendingWashPulses;
+  snapPpl19L = pulsesPerLiter19L;
+  snapPplWash = pulsesPerLiterWash;
+
+  if (snapLife500 != lastSavedLifetime500 || snapLife1500 != lastSavedLifetime1500 ||
+      snapLife19LP != lastSavedLifetime19LPulses || snapPend19LP != lastSavedPending19LPulses ||
+      snapLifeWashP != lastSavedLifetimeWashPulses || snapPendWashP != lastSavedPendingWashPulses ||
+      snapPpl19L != lastSavedPpl19L || snapPplWash != lastSavedPplWash) {
     changed = true;
   }
+
   for (int i = 0; i < 12; i++) {
     snap500[i] = nozzleBottles500[i];
     snap1500[i] = nozzleBottles1500[i];
@@ -273,6 +362,30 @@ void writeFlashData(bool forceSave) {
   if (snapLife1500 != lastSavedLifetime1500 || forceSave) {
     prefs.putLong("mod_life_1500", snapLife1500);
     lastSavedLifetime1500 = snapLife1500;
+  }
+  if (snapPpl19L != lastSavedPpl19L || forceSave) {
+    prefs.putInt("ppl_19l", snapPpl19L);
+    lastSavedPpl19L = snapPpl19L;
+  }
+  if (snapPplWash != lastSavedPplWash || forceSave) {
+    prefs.putInt("ppl_wash", snapPplWash);
+    lastSavedPplWash = snapPplWash;
+  }
+  if (snapLife19LP != lastSavedLifetime19LPulses || forceSave) {
+    prefs.putLong("life_19l_p", snapLife19LP);
+    lastSavedLifetime19LPulses = snapLife19LP;
+  }
+  if (snapPend19LP != lastSavedPending19LPulses || forceSave) {
+    prefs.putLong("pend_19l_p", snapPend19LP);
+    lastSavedPending19LPulses = snapPend19LP;
+  }
+  if (snapLifeWashP != lastSavedLifetimeWashPulses || forceSave) {
+    prefs.putLong("life_wash_p", snapLifeWashP);
+    lastSavedLifetimeWashPulses = snapLifeWashP;
+  }
+  if (snapPendWashP != lastSavedPendingWashPulses || forceSave) {
+    prefs.putLong("pend_wash_p", snapPendWashP);
+    lastSavedPendingWashPulses = snapPendWashP;
   }
 
   for (int i = 0; i < 12; i++) {
@@ -306,7 +419,7 @@ void forceSaveBottlesToFlash() {
   writeFlashData(true);
 }
 
-// 10 منٹ بعد فائر بیس میں ٹرانسفر (کامیابی پر پینڈنگ زیرو، لیکن لائف ٹائم بیک اپ ہمیشہ محفوظ)
+// 10 منٹ بعد فائر بیس میں ٹرانسفر (پوائنٹ کے ساتھ لیٹرز بھی بھیجے جائیں گے)
 bool transfer48hBottlesToFirebase() {
   if (WiFi.status() != WL_CONNECTED) {
     lastTransferStatus = "وائی فائی آف لائن (میموری میں محفوظ)";
@@ -317,6 +430,10 @@ bool transfer48hBottlesToFirebase() {
   long batch1500[12] = {0};
   long total500 = 0;
   long total1500 = 0;
+  long batch19LPulses = 0;
+  long batchWashPulses = 0;
+  int ppl19 = 450;
+  int pplWash = 450;
 
   portENTER_CRITICAL(&counterMux);
   for (int i = 0; i < 12; i++) {
@@ -325,11 +442,18 @@ bool transfer48hBottlesToFirebase() {
     total500 += batch500[i];
     total1500 += batch1500[i];
   }
+  batch19LPulses = pending19LPulses;
+  batchWashPulses = pendingWashPulses;
+  ppl19 = (pulsesPerLiter19L > 0) ? pulsesPerLiter19L : 450;
+  pplWash = (pulsesPerLiterWash > 0) ? pulsesPerLiterWash : 450;
   portEXIT_CRITICAL(&counterMux);
 
-  if (total500 == 0 && total1500 == 0) {
+  double batch19LLiters = (double)batch19LPulses / (double)ppl19;
+  double batchWashLiters = (double)batchWashPulses / (double)pplWash;
+
+  if (total500 == 0 && total1500 == 0 && batch19LPulses == 0 && batchWashPulses == 0) {
     if (flashDirty) saveBottlesToFlash();
-    lastTransferStatus = "کوئی نئی پینڈنگ بوتل نہیں (0)";
+    lastTransferStatus = "کوئی نیا پینڈنگ ریکارڈ نہیں (0)";
     return true;
   }
 
@@ -339,6 +463,8 @@ bool transfer48hBottlesToFirebase() {
 
   long existing500 = 0;
   long existing1500 = 0;
+  double existing19L = 0.0;
+  double existingWash = 0.0;
   String basePath = DB_URL + "/afuma_water/" + MACHINE_ID + "/bottles_48h_log.json";
 
   HTTPClient getHttp;
@@ -363,6 +489,12 @@ bool transfer48hBottlesToFirebase() {
     if (deserializeJson(doc, body) == DeserializationError::Ok) {
       if (doc["total_500ml"].is<long>()) existing500 = doc["total_500ml"].as<long>();
       if (doc["total_1500ml"].is<long>()) existing1500 = doc["total_1500ml"].as<long>();
+      if (doc["total_19l_liters"].is<double>() || doc["total_19l_liters"].is<long>()) {
+        existing19L = doc["total_19l_liters"].as<double>();
+      }
+      if (doc["total_wash_liters"].is<double>() || doc["total_wash_liters"].is<long>()) {
+        existingWash = doc["total_wash_liters"].as<double>();
+      }
     } else {
       lastTransferStatus = "ڈیٹا پڑھنے میں خرابی";
       return false;
@@ -371,6 +503,8 @@ bool transfer48hBottlesToFirebase() {
 
   long updated500 = existing500 + total500;
   long updated1500 = existing1500 + total1500;
+  double updated19L = existing19L + batch19LLiters;
+  double updatedWash = existingWash + batchWashLiters;
 
   WiFiClientSecure patchClient;
   patchClient.setInsecure();
@@ -386,8 +520,12 @@ bool transfer48hBottlesToFirebase() {
   patchHttp.addHeader("Content-Type", "application/json");
   String payload = "{\"total_500ml\":" + String(updated500) +
                    ",\"total_1500ml\":" + String(updated1500) +
+                   ",\"total_19l_liters\":" + String(updated19L, 2) +
+                   ",\"total_wash_liters\":" + String(updatedWash, 2) +
                    ",\"transferred_500ml\":" + String(total500) +
-                   ",\"transferred_1500ml\":" + String(total1500) + "}";
+                   ",\"transferred_1500ml\":" + String(total1500) +
+                   ",\"transferred_19l_liters\":" + String(batch19LLiters, 2) +
+                   ",\"transferred_wash_liters\":" + String(batchWashLiters, 2) + "}";
   int patchCode = patchHttp.PATCH(payload);
   patchHttp.end();
 
@@ -400,11 +538,16 @@ bool transfer48hBottlesToFirebase() {
       nozzleBottles1500[i] -= batch1500[i];
       if (nozzleBottles1500[i] < 0) nozzleBottles1500[i] = 0;
     }
+    pending19LPulses -= batch19LPulses;
+    if (pending19LPulses < 0) pending19LPulses = 0;
+
+    pendingWashPulses -= batchWashPulses;
+    if (pendingWashPulses < 0) pendingWashPulses = 0;
     portEXIT_CRITICAL(&counterMux);
 
-    // ٹرانسفر کے بعد پینڈنگ 0 اور لائف ٹائم بیک اپ ایک ہی رائٹ میں Flash میں سیو
     forceSaveBottlesToFlash();
-    lastTransferStatus = "✅ منتقل (500ml: +" + String(total500) + ", 1500ml: +" + String(total1500) + ")";
+    lastTransferStatus = "✅ منتقل (500:+" + String(total500) + ", 1500:+" + String(total1500) +
+                         ", 19L:+" + String(batch19LLiters, 2) + "L, Wash:+" + String(batchWashLiters, 2) + "L)";
     return true;
   }
 
@@ -428,10 +571,33 @@ String buildOfflineAppHtml() {
   .top-counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
   .cnt-box { background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 12px; text-align: center; }
   .cnt-box.life-box { background: #f0fdf4; border-color: #22c55e; }
+  .cnt-box.extra-life-box { background: #fefce8; border-color: #eab308; }
+  .cnt-box.extra-pend-box { background: #fff7ed; border-color: #fb923c; }
+
   .cnt-label { font-size: 13px; font-weight: 800; color: #0369a1; margin-bottom: 4px; }
   .life-box .cnt-label { color: #15803d; }
-  .cnt-num { font-size: 26px; font-weight: 900; color: #0f172a; }
+  .extra-life-box .cnt-label { color: #a16207; }
+  .extra-pend-box .cnt-label { color: #c2410c; }
+
+  .pin-tag { display: inline-block; background: #1e293b; color: #ffffff; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px; margin-top: 3px; direction: ltr; }
+  .pulse-sub { font-size: 11px; font-weight: 700; color: #475569; margin-top: 3px; }
+
+  /* ہر نوزل پر والو اور سینسر پن کی علیحدہ واضح پٹی */
+  .nz-pins-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+  .pin-badge-valve { background: #fee2e2; border: 1px solid #ef4444; color: #991b1b; border-radius: 8px; padding: 6px 4px; text-align: center; font-size: 12px; font-weight: 800; }
+  .pin-badge-sensor { background: #e0f2fe; border: 1px solid #0284c7; color: #075985; border-radius: 8px; padding: 6px 4px; text-align: center; font-size: 12px; font-weight: 800; }
+  .pin-num-big { display: block; font-size: 15px; font-weight: 900; margin-top: 2px; direction: ltr; }
+
+  /* 19L اور واشنگ پلس سیٹنگ باکس */
+  .extra-cal-box { background: #f8fafc; border: 1.5px solid #94a3b8; border-radius: 12px; padding: 10px; margin-bottom: 12px; }
+  .extra-cal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .cal-item label { display: block; font-size: 12px; font-weight: 800; color: #1e293b; margin-bottom: 4px; }
+  .cal-item input { width: 100%; padding: 7px; border-radius: 8px; border: 1px solid #64748b; text-align: center; font-size: 15px; font-weight: 800; }
+
+  .cnt-num { font-size: 26px; font-weight: 900; color: #0f172a; direction: ltr; }
   .life-box .cnt-num { color: #166534; }
+  .extra-life-box .cnt-num { color: #854d0e; }
+  .extra-pend-box .cnt-num { color: #9a3412; }
 
   .sync-bar { background: #eff6ff; border: 1px solid #93c5fd; border-radius: 10px; padding: 8px 10px; margin-bottom: 12px; font-size: 12px; font-weight: 800; color: #1e3a8a; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
   .sync-now-btn { background: #0284c7; color: #fff; border: none; padding: 7px 12px; border-radius: 8px; font-weight: 800; cursor: pointer; font-size: 12px; }
@@ -444,7 +610,7 @@ String buildOfflineAppHtml() {
 
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
   .card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 14px; padding: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.05); }
-  .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; }
+  .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; }
   .nz-title { font-size: 17px; font-weight: 800; color: #0369a1; }
 
   .pwr-btn { padding: 6px 14px; border: none; border-radius: 16px; font-size: 13px; font-weight: 800; cursor: pointer; }
@@ -465,6 +631,7 @@ String buildOfflineAppHtml() {
 </head>
 <body>
 
+  <!-- 1. پہلے دو خانے: 500ml اور 1500ml مستقل بیک اپ -->
   <div class="sec-title">🔒 ماڈول کی مستقل میموری بیک اپ (کبھی زیرو نہیں ہوگا):</div>
   <div class="top-counters">
     <div class="cnt-box life-box">
@@ -477,6 +644,7 @@ String buildOfflineAppHtml() {
     </div>
   </div>
 
+  <!-- 2. اگلے دو خانے: 500ml اور 1500ml پینڈنگ -->
   <div class="sec-title">⏳ ایڈمن پینل میں جانے کے لیے جمع بوتلیں (ہر 10 منٹ بعد):</div>
   <div class="top-counters">
     <div class="cnt-box">
@@ -487,6 +655,55 @@ String buildOfflineAppHtml() {
       <div class="cnt-label">پینڈنگ 1500 ml</div>
       <div class="cnt-num" id="tot1500">0</div>
     </div>
+  </div>
+
+  <!-- 3. 19 لیٹر فلو سینسر اور واشنگ فلو سینسر (پوائنٹ کے ساتھ لیٹرز) -->
+  <div class="sec-title">💧 19 لیٹر اور واشنگ فلو سینسر (مستقل بیک اپ - پوائنٹ کے ساتھ):</div>
+  <div class="top-counters">
+    <div class="cnt-box extra-life-box">
+      <div class="cnt-label">کل بیک اپ 19 لیٹر</div>
+      <div class="cnt-num" id="life19L">0.00 L</div>
+      <div class="pulse-sub" id="life19LPulses">پلس: 0</div>
+      <div class="pin-tag">Sensor Pin: 3</div>
+    </div>
+    <div class="cnt-box extra-life-box">
+      <div class="cnt-label">کل بیک اپ واشنگ</div>
+      <div class="cnt-num" id="lifeWash">0.00 L</div>
+      <div class="pulse-sub" id="lifeWashPulses">پلس: 0</div>
+      <div class="pin-tag">Sensor Pin: 46</div>
+    </div>
+  </div>
+
+  <div class="sec-title">⏳ 19 لیٹر اور واشنگ پینڈنگ ریکارڈ (پوائنٹ کے ساتھ ٹرانسفر):</div>
+  <div class="top-counters">
+    <div class="cnt-box extra-pend-box">
+      <div class="cnt-label">پینڈنگ 19 لیٹر</div>
+      <div class="cnt-num" id="pend19L">0.00 L</div>
+      <div class="pulse-sub" id="pend19LPulses">پلس: 0</div>
+      <div class="pin-tag">Pin: 3</div>
+    </div>
+    <div class="cnt-box extra-pend-box">
+      <div class="cnt-label">پینڈنگ واشنگ</div>
+      <div class="cnt-num" id="pendWash">0.00 L</div>
+      <div class="pulse-sub" id="pendWashPulses">پلس: 0</div>
+      <div class="pin-tag">Pin: 46</div>
+    </div>
+  </div>
+
+  <!-- 19 لیٹر اور واشنگ کے پلس سیٹ کرنے کا سیکشن -->
+  <div class="extra-cal-box">
+    <div class="sec-title" style="margin-bottom:8px;">⚙️ 19 لیٹر اور واشنگ فلو سینسر پلس سیٹنگ (فی 1 لیٹر):</div>
+    <div class="extra-cal-grid">
+      <div class="cal-item">
+        <label>19 لیٹر (1 لیٹر کی پلس):</label>
+        <input type="number" id="inPpl19L" value="450">
+      </div>
+      <div class="cal-item">
+        <label>واشنگ (1 لیٹر کی پلس):</label>
+        <input type="number" id="inPplWash" value="450">
+      </div>
+    </div>
+    <button class="save-btn" onclick="saveExtraPulses()">19 لیٹر اور واشنگ پلس محفوظ کریں (Save)</button>
   </div>
 
   <div class="sync-bar">
@@ -502,20 +719,21 @@ String buildOfflineAppHtml() {
     <button class="tab" id="tab2" onclick="switchSide(2)">سائیڈ 2 (نوزل 7 تا 12)</button>
   </div>
 
-  <div class="info-banner" id="groupInfo">پش بٹن 1 دبا کر چھوڑ دیں: نوزل 1 تا 6 اپنے سینسر پر بند ہوں گی</div>
+  <div class="info-banner" id="groupInfo">پش بٹن 1 (Pin 1) دبا کر چھوڑ دیں: نوزل 1 تا 6 اپنے سینسر پر بند ہوں گی</div>
   <div class="grid" id="nozzlesGrid"></div>
 
 <script>
   let activeSide = 1;
   let latestData = null;
+  let calInputsInitialized = false;
 
   function switchSide(s) {
     activeSide = s;
     document.getElementById('tab1').className = 'tab ' + (s === 1 ? 'active' : '');
     document.getElementById('tab2').className = 'tab ' + (s === 2 ? 'active' : '');
     document.getElementById('groupInfo').innerText = (s === 1)
-      ? 'پش بٹن 1 دبا کر چھوڑ دیں: نوزل 1 تا 6 اپنے سینسر پر بند ہوں گی'
-      : 'پش بٹن 2 دبا کر چھوڑ دیں: نوزل 7 تا 12 اپنے سینسر پر بند ہوں گی';
+      ? 'پش بٹن 1 (Pin 1) دبا کر چھوڑ دیں: نوزل 1 تا 6 اپنے سینسر پر بند ہوں گی'
+      : 'پش بٹن 2 (Pin 2) دبا کر چھوڑ دیں: نوزل 7 تا 12 اپنے سینسر پر بند ہوں گی';
     renderGrid(true);
   }
 
@@ -536,6 +754,16 @@ String buildOfflineAppHtml() {
           <div class="card-top">
             <span class="nz-title">نوزل نمبر ${i + 1}</span>
             <button id="pwr_${i}" class="pwr-btn ${nz.on ? 'pwr-on' : 'pwr-off'}" onclick="toggleNozzle(${i})">${nz.on ? 'آن (ON)' : 'آف (OFF)'}</button>
+          </div>
+          <div class="nz-pins-grid">
+            <div class="pin-badge-valve">
+              🔴 سولینائیڈ والو پن
+              <span class="pin-num-big">Valve Pin: ${nz.vPin}</span>
+            </div>
+            <div class="pin-badge-sensor">
+              🔵 فلو سینسر پن
+              <span class="pin-num-big">Sensor Pin: ${nz.sPin}</span>
+            </div>
           </div>
           <div class="ml-btns">
             <button id="b500_${i}" class="ml-btn ${nz.ml === 500 ? 'sel' : ''}" onclick="setMl(${i}, 500)">500 ml</button>
@@ -594,6 +822,17 @@ String buildOfflineAppHtml() {
     });
   }
 
+  function saveExtraPulses() {
+    const p19 = document.getElementById('inPpl19L').value;
+    const pWash = document.getElementById('inPplWash').value;
+    fetch(`/set_extra_pulses?p19=${p19}&pwash=${pWash}`).then(r => r.json()).then(res => {
+      if (res.ok) {
+        alert('19 لیٹر اور واشنگ کی پلس سیٹنگ محفوظ ہو گئی!');
+        poll();
+      }
+    });
+  }
+
   function syncNow() {
     document.getElementById('syncStat').innerText = 'بھیجا جا رہا ہے...';
     fetch('/sync_now').then(r => r.json()).then(res => {
@@ -610,6 +849,23 @@ String buildOfflineAppHtml() {
       document.getElementById('life1500').innerText = d.life1500;
       document.getElementById('tot500').innerText = d.total500;
       document.getElementById('tot1500').innerText = d.total1500;
+
+      document.getElementById('life19L').innerText = Number(d.life19L).toFixed(2) + ' L';
+      document.getElementById('lifeWash').innerText = Number(d.lifeWash).toFixed(2) + ' L';
+      document.getElementById('pend19L').innerText = Number(d.pend19L).toFixed(2) + ' L';
+      document.getElementById('pendWash').innerText = Number(d.pendWash).toFixed(2) + ' L';
+
+      document.getElementById('life19LPulses').innerText = 'کل پلس: ' + d.life19LP;
+      document.getElementById('lifeWashPulses').innerText = 'کل پلس: ' + d.lifeWashP;
+      document.getElementById('pend19LPulses').innerText = 'پینڈنگ پلس: ' + d.pend19LP;
+      document.getElementById('pendWashPulses').innerText = 'پینڈنگ پلس: ' + d.pendWashP;
+
+      if (!calInputsInitialized) {
+        document.getElementById('inPpl19L').value = d.ppl19L;
+        document.getElementById('inPplWash').value = d.pplWash;
+        calInputsInitialized = true;
+      }
+
       document.getElementById('wifiStat').innerText = d.wifiConnected ? 'آن لائن (متصل)' : 'آف لائن';
       document.getElementById('syncStat').innerText = d.lastSync || '--';
       renderGrid(firstLoad);
@@ -633,27 +889,53 @@ void handleStatus() {
   long total1500 = 0;
   long life500 = 0;
   long life1500 = 0;
+  long l19P = 0, p19P = 0;
+  long lWashP = 0, pWashP = 0;
+  int ppl19 = 450, pplWash = 450;
 
   portENTER_CRITICAL(&counterMux);
   life500 = moduleLifetime500;
   life1500 = moduleLifetime1500;
+  l19P = lifetime19LPulses;
+  p19P = pending19LPulses;
+  lWashP = lifetimeWashPulses;
+  pWashP = pendingWashPulses;
+  ppl19 = (pulsesPerLiter19L > 0) ? pulsesPerLiter19L : 450;
+  pplWash = (pulsesPerLiterWash > 0) ? pulsesPerLiterWash : 450;
   for (int i = 0; i < 12; i++) {
     total500 += nozzleBottles500[i];
     total1500 += nozzleBottles1500[i];
   }
   portEXIT_CRITICAL(&counterMux);
 
+  double l19Liters = (double)l19P / (double)ppl19;
+  double p19Liters = (double)p19P / (double)ppl19;
+  double lWashLiters = (double)lWashP / (double)pplWash;
+  double pWashLiters = (double)pWashP / (double)pplWash;
+
   String json = "{";
   json += "\"life500\":" + String(life500) + ",";
   json += "\"life1500\":" + String(life1500) + ",";
   json += "\"total500\":" + String(total500) + ",";
   json += "\"total1500\":" + String(total1500) + ",";
+  json += "\"life19L\":" + String(l19Liters, 2) + ",";
+  json += "\"lifeWash\":" + String(lWashLiters, 2) + ",";
+  json += "\"pend19L\":" + String(p19Liters, 2) + ",";
+  json += "\"pendWash\":" + String(pWashLiters, 2) + ",";
+  json += "\"life19LP\":" + String(l19P) + ",";
+  json += "\"lifeWashP\":" + String(lWashP) + ",";
+  json += "\"pend19LP\":" + String(p19P) + ",";
+  json += "\"pendWashP\":" + String(pWashP) + ",";
+  json += "\"ppl19L\":" + String(ppl19) + ",";
+  json += "\"pplWash\":" + String(pplWash) + ",";
   json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
   json += "\"lastSync\":\"" + lastTransferStatus + "\",";
   json += "\"nozzles\":[";
   for (int i = 0; i < 12; i++) {
     if (i > 0) json += ",";
     json += "{";
+    json += "\"vPin\":" + String(VALVE_PINS[i]) + ",";
+    json += "\"sPin\":" + String(SENSOR_PINS[i]) + ",";
     json += "\"on\":" + String(nozzleIsOn[i] ? "true" : "false") + ",";
     json += "\"ml\":" + String(nozzleSelectedMl[i]) + ",";
     json += "\"p500\":" + String(nozzlePulses500[i]) + ",";
@@ -666,6 +948,30 @@ void handleStatus() {
   }
   json += "]}";
   server.send(200, "application/json", json);
+}
+
+void handleSetExtraPulses() {
+  bool updated = false;
+  if (server.hasArg("p19")) {
+    int p19 = server.arg("p19").toInt();
+    if (p19 > 0) {
+      pulsesPerLiter19L = p19;
+      updated = true;
+    }
+  }
+  if (server.hasArg("pwash")) {
+    int pw = server.arg("pwash").toInt();
+    if (pw > 0) {
+      pulsesPerLiterWash = pw;
+      updated = true;
+    }
+  }
+  if (updated) {
+    forceSaveBottlesToFlash();
+    server.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    server.send(400, "application/json", "{\"ok\":false}");
+  }
 }
 
 void handleSyncNow() {
@@ -724,6 +1030,12 @@ void setup() {
   pinMode(PUSH_BTN_1_6_PIN, INPUT_PULLUP);
   pinMode(PUSH_BTN_7_12_PIN, INPUT_PULLUP);
 
+  // نئے دو فلو سینسر سیٹ اپ (Pin 3 اور Pin 46)
+  pinMode(FLOW_19L_PIN, INPUT_PULLUP);
+  pinMode(FLOW_WASH_PIN, INPUT); // GPIO 46 ان پٹ اونلی پن ہے
+  attachInterrupt(digitalPinToInterrupt(FLOW_19L_PIN), isrFlow19L, FALLING);
+  attachInterrupt(digitalPinToInterrupt(FLOW_WASH_PIN), isrFlowWash, FALLING);
+
   void (*isrTable[12])() = {
     nzISR0, nzISR1, nzISR2, nzISR3, nzISR4, nzISR5,
     nzISR6, nzISR7, nzISR8, nzISR9, nzISR10, nzISR11
@@ -757,6 +1069,7 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
   server.on("/set_nozzle", handleSetNozzle);
+  server.on("/set_extra_pulses", handleSetExtraPulses);
   server.on("/sync_now", handleSyncNow);
   server.onNotFound(handleRoot);
   server.begin();
@@ -774,13 +1087,13 @@ void loop() {
     WiFi.begin(HOME_SSID, HOME_PASS);
   }
 
-  // میموری کی حفاظت: ہر 100 بوتل مکمل ہونے پر یا ہر 10 منٹ بعد Flash میں سیو
+  // میموری کی حفاظت: ہر 12 یونٹس مکمل ہونے پر یا ہر 1 منٹ بعد Flash میں سیو
   if (flashDirty && (unsavedBottleCount >= SAVE_EVERY_N_BOTTLES || (now - lastFlashSaveMs >= FLASH_SAVE_INTERVAL_MS))) {
     lastFlashSaveMs = now;
     saveBottlesToFlash();
   }
 
-   // ہر 10 منٹ بعد فائر بیس میں ڈیٹا بھیجنا (اور فیل ہونے پر ہر 1 منٹ بعد دوبارہ کوشش)
+  // ہر 10 منٹ بعد فائر بیس میں ڈیٹا بھیجنا (اور فیل ہونے پر ہر 1 منٹ بعد دوبارہ کوشش)
   if ((now - transferWindowStartMs) >= TRANSFER_INTERVAL_MS) {
     if (lastFailedTransferRetryMs == 0 || (now - lastFailedTransferRetryMs) >= 60000UL) {
       lastFailedTransferRetryMs = now;
