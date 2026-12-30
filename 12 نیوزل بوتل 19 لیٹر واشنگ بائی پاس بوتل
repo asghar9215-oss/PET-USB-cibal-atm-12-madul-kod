@@ -7,7 +7,7 @@
 #include <nvs_flash.h>
 #include <time.h>
 
-// 1. گھر / لوکیشن کا وائی فائی (ہر 6 گھنٹے بعد ڈیٹا فائر بیس میں بھیجنے کے لیے)
+// 1. گھر / لوکیشن کا وائی فائی (فائر بیس میں ڈیٹا بھیجنے اور لینے کے لیے)
 const char* HOME_SSID = "AAS PET BOTTLE";
 const char* HOME_PASS = "Asghar@1585";
 
@@ -20,10 +20,11 @@ const String MACHINE_ID = "machine_01";
 const String DB_URL = "https://natural1-pure-life-default-rtdb.firebaseio.com";
 const String FIREBASE_AUTH = "AIzaSyBGRG9bq50l7iJScFE4GDJY_YLIiqrl9-s";
 
-// ٹائمرز
-const unsigned long TRANSFER_INTERVAL_MS    = 6UL * 60UL * 60UL * 1000UL; // ہر 6 گھنٹے بعد فائر بیس میں ڈیٹا ٹرانسفر
-const unsigned long DOWNLOAD_INTERVAL_MS    = 2UL * 60UL * 60UL * 1000UL; // ہر 2 گھنٹے بعد ایڈمن سے سیٹنگز اور کمانڈز ڈاؤن لوڈ
-const unsigned long WASH_SESSION_STOP_MS    = 1000UL;                     // واشنگ کی سپیڈ تیز ہے: 1 سیکنڈ بہاؤ رکنے پر 1 گنتی مکمل
+// ٹائمرز اور واشنگ گنتی سیٹنگز
+const unsigned long TRANSFER_INTERVAL_MS    = 1UL * 60UL * 60UL * 1000UL; // ہر 1 گھنٹے بعد فائر بیس میں ڈیٹا ٹرانسفر
+const unsigned long DOWNLOAD_INTERVAL_MS    = 5UL * 60UL * 1000UL;        // ہر 5 منٹ بعد ایڈمن سے سیٹنگز اور کمانڈز ڈاؤن لوڈ
+const unsigned long WASH_SESSION_STOP_MS    = 80UL;                       // 80ms وقفے پر بھی فوراً 1 گنتی مکمل
+const long WASH_PULSES_PER_BOTTLE           = 45L;                        // بغیر رکے لگاتار واشنگ پر ہر 45 پلس پر 1 بوتل گنی جائے
 const unsigned long VALVE_19L_STOP_MS       = 3000UL;                     // 19 لیٹر والو بند ہونے کے 3 سیکنڈ بعد 1 گنتی اور ٹرانزیکشن مکمل
 const unsigned long BYPASS_SESSION_STOP_MS  = 1200UL;                     // بائی پاس بہاؤ رکنے کے 1.2 سیکنڈ بعد 1 گنتی اور ہسٹری مکمل
 
@@ -51,6 +52,7 @@ bool side2Enabled = true;  // نوزلز 7 تا 12
 unsigned long lastAckResetBottles = 0;
 unsigned long lastAckReset19LWash = 0;
 unsigned long lastAckResetBypass  = 0;
+unsigned long lastAckResetAll     = 0;
 
 const int VALVE_PINS[12] = {
   4, 5, 6, 7, 8, 9,        // والو 1 تا والو 6
@@ -67,10 +69,10 @@ const unsigned long MIN_VALID_LOW_US     = 3500UL;  // سگنل کم از کم 3
 const unsigned long MIN_VALID_HIGH_US    = 2500UL;  // پچھلی پلس کے بعد کم از کم 2.5ms تک HIGH رہا ہو
 const unsigned long MIN_PULSE_PERIOD_US  = 9000UL;  // دو پلسز کے درمیان کم از کم 9ms وقفہ
 
-// 19 لیٹر اور تیز واشنگ سینسر کے لیے الگ تیز فلٹر
-const unsigned long AUX_MIN_LOW_US       = 1000UL;  // 1.0ms LOW (تیز واشنگ کے لیے)
-const unsigned long AUX_MIN_HIGH_US      = 800UL;   // 0.8ms HIGH
-const unsigned long AUX_MIN_PERIOD_US    = 2500UL;  // 2.5ms وقفہ
+// 19 لیٹر اور تیز واشنگ سینسر کے لیے الگ سپر فاسٹ فلٹر (تاکہ تیز واشنگ کی کوئی پلس اور گنتی ضائع نہ ہو)
+const unsigned long AUX_MIN_LOW_US       = 300UL;   // 0.3ms LOW (تیز پریشر واشنگ کے لیے)
+const unsigned long AUX_MIN_HIGH_US      = 300UL;   // 0.3ms HIGH
+const unsigned long AUX_MIN_PERIOD_US    = 900UL;   // 0.9ms وقفہ
 
 const unsigned long BTN_DEBOUNCE_MS      = 60UL;
 
@@ -262,9 +264,9 @@ unsigned long lastWifiRetryMs = 0;
 unsigned long transferWindowStartMs = 0;
 unsigned long lastFailedTransferRetryMs = 0;
 unsigned long lastDownloadSettingsMs = 0;
-bool initialAdminSyncDone = false;
+bool bootTransferCompleted = false;
 
-String lastTransferStatus = "تیار (ہر 6 گھنٹے بعد فائر بیس سیو)";
+String lastTransferStatus = "پاور آن — وائی فائی جڑتے ہی فوری ڈیٹا ٹرانسفر ہوگا";
 
 portMUX_TYPE counterMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -608,6 +610,8 @@ void saveAllToFlashNow() {
     lastSavedLifetime19LPulses = data.lifetime19LPulses;
   }
 
+  prefs.putULong("ack_all", lastAckResetAll);
+
   prefs.putInt("sess_cnt", pendingSessionCount);
   if (pendingSessionCount > 0) {
     Flow19SessionPacked packed[MAX_PENDING_SESSIONS];
@@ -658,6 +662,22 @@ void saveAllToFlashNow() {
     prefs.remove("byp_blob");
   }
 
+  prefs.putInt("pbyp_cnt", pendingBypassEventCount);
+  if (pendingBypassEventCount > 0) {
+    BypassEventPacked pbPacked[MAX_BYPASS_EVENTS];
+    memset(pbPacked, 0, sizeof(pbPacked));
+    for (int i = 0; i < pendingBypassEventCount; i++) {
+      pbPacked[i].nozzleNum = pendingBypassEvents[i].nozzleNum;
+      pbPacked[i].liters = pendingBypassEvents[i].liters;
+      pbPacked[i].epoch = pendingBypassEvents[i].epoch;
+      strncpy(pbPacked[i].dateTime, pendingBypassEvents[i].dateTime.c_str(), sizeof(pbPacked[i].dateTime) - 1);
+      strncpy(pbPacked[i].duration, pendingBypassEvents[i].duration.c_str(), sizeof(pbPacked[i].duration) - 1);
+    }
+    prefs.putBytes("pbyp_blob", pbPacked, pendingBypassEventCount * sizeof(BypassEventPacked));
+  } else {
+    prefs.remove("pbyp_blob");
+  }
+
   prefs.end();
 }
 
@@ -684,6 +704,7 @@ void loadSavedDataFromFlash() {
           lastAckResetBottles = data.lastAckResetBottles;
           lastAckReset19LWash = data.lastAckReset19LWash;
           lastAckResetBypass  = data.lastAckResetBypass;
+          lastAckResetAll     = prefs.getULong("ack_all", 0UL);
           pricePerLiter19L = (data.pricePerLiter19L >= 0) ? data.pricePerLiter19L : 5.0;
           pricePerLiterWash = (data.pricePerLiterWash >= 0) ? data.pricePerLiterWash : 0.0;
           pricePerLiterBypass = (data.pricePerLiterBypass >= 0) ? data.pricePerLiterBypass : 0.0;
@@ -727,7 +748,6 @@ void loadSavedDataFromFlash() {
         }
       }
     } else {
-      // v9 سے تمام پرانا ریکارڈ (بوتلیں، 19 لیٹر، واشنگ، بائی پاس) محفوظ رکھتے ہوئے v10 میں منتقل کریں
       struct V9Data {
         uint32_t magic;
         bool side1Enabled;
@@ -844,6 +864,22 @@ void loadSavedDataFromFlash() {
       } else bypassHistoryCount = 0;
     } else bypassHistoryCount = 0;
 
+    pendingBypassEventCount = prefs.getInt("pbyp_cnt", 0);
+    if (pendingBypassEventCount > 0 && pendingBypassEventCount <= MAX_BYPASS_EVENTS) {
+      size_t pbLen = prefs.getBytesLength("pbyp_blob");
+      if (pbLen == (size_t)(pendingBypassEventCount * sizeof(BypassEventPacked))) {
+        BypassEventPacked pbPacked[MAX_BYPASS_EVENTS];
+        prefs.getBytes("pbyp_blob", pbPacked, pbLen);
+        for (int i = 0; i < pendingBypassEventCount; i++) {
+          pendingBypassEvents[i].nozzleNum = pbPacked[i].nozzleNum;
+          pendingBypassEvents[i].liters = pbPacked[i].liters;
+          pendingBypassEvents[i].dateTime = String(pbPacked[i].dateTime);
+          pendingBypassEvents[i].duration = String(pbPacked[i].duration);
+          pendingBypassEvents[i].epoch = pbPacked[i].epoch;
+        }
+      } else pendingBypassEventCount = 0;
+    } else pendingBypassEventCount = 0;
+
     if (!isV10) {
       lifetime19LCount = historySessionCount;
       pending19LCount  = pendingSessionCount;
@@ -884,12 +920,12 @@ void processCompletedNozzles() {
   }
 
   if (anyBottleCompleted) {
-    delay(120);
+    delay(60);
     saveAllToFlashNow();
   }
 }
 
-// واشنگ کا والو کھل کر بند ہونے کی گنتی (1 سیکنڈ میں رکنے پر نمبر 1، 2، 3...)
+// واشنگ کی 100% درست گنتی (تیز کریٹ واشنگ اور لگاتار فلو دونوں کے لیے)
 void monitorWashSession() {
   unsigned long now = millis();
   long curLifeWashP = 0;
@@ -900,22 +936,33 @@ void monitorWashSession() {
   lastWashMs = lastWashPulseMillis;
   portEXIT_CRITICAL(&counterMux);
 
-  if (!washSessionActive && lastWashMs > 0 && (now - lastWashMs) < 1000UL && curLifeWashP > sessionStartLifetimeWashPulses) {
+  long deltaP = curLifeWashP - sessionStartLifetimeWashPulses;
+
+  if (!washSessionActive && lastWashMs > 0 && deltaP > 0) {
     washSessionActive = true;
   }
 
+  // 1. اگر بغیر رکے تیز واشنگ ہو رہی ہو تو ہر 45 پلسز پر خودکار 1 بوتل گن لے
+  if (washSessionActive && deltaP >= WASH_PULSES_PER_BOTTLE) {
+    long completedBottles = deltaP / WASH_PULSES_PER_BOTTLE;
+    lifetimeWashCount += completedBottles;
+    pendingWashCount  += completedBottles;
+    sessionStartLifetimeWashPulses += (completedBottles * WASH_PULSES_PER_BOTTLE);
+    saveAllToFlashNow();
+    return;
+  }
+
+  // 2. اگر والو 80ms کے لیے رُک جائے تو بچی ہوئی پلسز (کم از کم 15 پلسز) کو 1 بوتل گن لے
   if (washSessionActive && (now - lastWashMs) >= WASH_SESSION_STOP_MS) {
     washSessionActive = false;
-    long deltaP = curLifeWashP - sessionStartLifetimeWashPulses;
     sessionStartLifetimeWashPulses = curLifeWashP;
 
-    // کم از کم 15 پلسز آئیں تو 1 مکمل واشنگ سائیکل (والو کھل کر بند ہونا) گنیں
     if (deltaP >= 15) {
       lifetimeWashCount++;
       pendingWashCount++;
     }
     saveAllToFlashNow();
-  } else if (washFlashDirty && (now - lastWashMs) >= 3000UL) {
+  } else if (washFlashDirty && (now - lastWashMs) >= 2000UL) {
     saveAllToFlashNow();
   }
 }
@@ -1100,8 +1147,124 @@ void monitor19LValveSession() {
   }
 }
 
-void downloadSettingsFromAdmin() {
-  if (WiFi.status() != WL_CONNECTED) return;
+void resetAllBottlesLocally() {
+  portENTER_CRITICAL(&counterMux);
+  moduleLifetime500 = 0;
+  moduleLifetime1500 = 0;
+  for (int i = 0; i < 12; i++) {
+    nozzleBottles500[i] = 0;
+    nozzleBottles1500[i] = 0;
+  }
+  portEXIT_CRITICAL(&counterMux);
+}
+
+void resetAll19LWashLocally() {
+  portENTER_CRITICAL(&counterMux);
+  lifetime19LPulses = 0;
+  pending19LPulses = 0;
+  lifetimeWashPulses = 0;
+  pendingWashPulses = 0;
+  portEXIT_CRITICAL(&counterMux);
+  lastSavedLifetime19LPulses = 0;
+  sessionStartLifetimeWashPulses = 0;
+  lifetime19LCount = 0;
+  pending19LCount = 0;
+  lifetimeWashCount = 0;
+  pendingWashCount = 0;
+  historySessionCount = 0;
+  pendingSessionCount = 0;
+  last19LTxLiters = 0.0;
+  last19LTxAmount = 0.0;
+  last19LTxTime = "ایڈمن سے ری سیٹ کر دیا گیا";
+}
+
+void resetAllBypassLocally() {
+  portENTER_CRITICAL(&counterMux);
+  for (int i = 0; i < 12; i++) {
+    nozzleBypassLifePulses[i] = 0;
+    nozzleBypassPendPulses[i] = 0;
+    nzBypassSessionStartPulses[i] = 0;
+  }
+  portEXIT_CRITICAL(&counterMux);
+  lifetimeBypassCount = 0;
+  pendingBypassCount = 0;
+  bypassHistoryCount = 0;
+  pendingBypassEventCount = 0;
+}
+
+String checkRemoteDeletesOnly() {
+  if (WiFi.status() != WL_CONNECTED) return "";
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(5000);
+  bool needSave = false;
+  String actionNote = "";
+
+  String cmdPaths[2] = {
+    DB_URL + "/afuma_water/" + MACHINE_ID + "/remote_commands.json?auth=" + FIREBASE_AUTH,
+    DB_URL + "/afuma_water/settings/remote_commands.json?auth=" + FIREBASE_AUTH
+  };
+
+  for (int p = 0; p < 2; p++) {
+    HTTPClient cmdHttp;
+    cmdHttp.setReuse(false);
+    cmdHttp.setTimeout(5000);
+    if (cmdHttp.begin(client, cmdPaths[p])) {
+      int code = cmdHttp.GET();
+      if (code == 200) {
+        String body = cmdHttp.getString();
+        if (body != "null" && body.length() > 2) {
+          unsigned long cmdBot = getJsonULong(body, "reset_bottles_ts", 0UL);
+          unsigned long cmd19W = getJsonULong(body, "reset_19l_wash_ts", 0UL);
+          unsigned long cmdByp = getJsonULong(body, "reset_bypass_ts", 0UL);
+          unsigned long cmdAll = getJsonULong(body, "reset_all_ts", 0UL);
+
+          if (cmdAll > 0 && cmdAll != lastAckResetAll) {
+            lastAckResetAll = cmdAll;
+            resetAllBottlesLocally();
+            resetAll19LWashLocally();
+            resetAllBypassLocally();
+            needSave = true;
+            actionNote = "ایڈمن سے تمام ریکارڈ پرماننٹ ڈیلیٹ";
+          }
+          if (cmdBot > 0 && cmdBot != lastAckResetBottles) {
+            lastAckResetBottles = cmdBot;
+            resetAllBottlesLocally();
+            needSave = true;
+            if (actionNote.length() > 0) actionNote += " | ";
+            actionNote += "بوتلوں کا ریکارڈ ڈیلیٹ";
+          }
+          if (cmd19W > 0 && cmd19W != lastAckReset19LWash) {
+            lastAckReset19LWash = cmd19W;
+            resetAll19LWashLocally();
+            needSave = true;
+            if (actionNote.length() > 0) actionNote += " | ";
+            actionNote += "19L و واشنگ ڈیلیٹ";
+          }
+          if (cmdByp > 0 && cmdByp != lastAckResetBypass) {
+            lastAckResetBypass = cmdByp;
+            resetAllBypassLocally();
+            needSave = true;
+            if (actionNote.length() > 0) actionNote += " | ";
+            actionNote += "بائی پاس ریکارڈ ڈیلیٹ";
+          }
+        }
+      }
+      cmdHttp.end();
+    }
+  }
+
+  if (needSave) {
+    saveAllToFlashNow();
+  }
+  return actionNote;
+}
+
+String downloadSettingsFromAdmin() {
+  if (WiFi.status() != WL_CONNECTED) return "";
+
+  String delNote = checkRemoteDeletesOnly();
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -1176,71 +1339,48 @@ void downloadSettingsFromAdmin() {
     lockHttp.end();
   }
 
-  String cmdUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/remote_commands.json?auth=" + FIREBASE_AUTH;
-  HTTPClient cmdHttp;
-  cmdHttp.setReuse(false);
-  cmdHttp.setTimeout(5000);
-  if (cmdHttp.begin(client, cmdUrl)) {
-    int code = cmdHttp.GET();
-    if (code == 200) {
-      String body = cmdHttp.getString();
-      if (body != "null" && body.length() > 2) {
-        unsigned long cmdBot = getJsonULong(body, "reset_bottles_ts", 0UL);
-        unsigned long cmd19W = getJsonULong(body, "reset_19l_wash_ts", 0UL);
-        unsigned long cmdByp = getJsonULong(body, "reset_bypass_ts", 0UL);
-
-        if (cmdBot > 0 && cmdBot != lastAckResetBottles) {
-          lastAckResetBottles = cmdBot;
-          portENTER_CRITICAL(&counterMux);
-          moduleLifetime500 = 0;
-          moduleLifetime1500 = 0;
-          portEXIT_CRITICAL(&counterMux);
-          needSave = true;
-        }
-        if (cmd19W > 0 && cmd19W != lastAckReset19LWash) {
-          lastAckReset19LWash = cmd19W;
-          portENTER_CRITICAL(&counterMux);
-          lifetime19LPulses = 0;
-          lifetimeWashPulses = 0;
-          portEXIT_CRITICAL(&counterMux);
-          lastSavedLifetime19LPulses = 0;
-          sessionStartLifetimeWashPulses = 0;
-          lifetime19LCount = 0;
-          lifetimeWashCount = 0;
-          historySessionCount = 0;
-          last19LTxLiters = 0.0;
-          last19LTxAmount = 0.0;
-          last19LTxTime = "ایڈمن سے ری سیٹ کر دیا گیا";
-          needSave = true;
-        }
-        if (cmdByp > 0 && cmdByp != lastAckResetBypass) {
-          lastAckResetBypass = cmdByp;
-          portENTER_CRITICAL(&counterMux);
-          for (int i = 0; i < 12; i++) {
-            nozzleBypassLifePulses[i] = 0;
-            nozzleBypassPendPulses[i] = 0;
-            nzBypassSessionStartPulses[i] = 0;
-          }
-          portEXIT_CRITICAL(&counterMux);
-          lifetimeBypassCount = 0;
-          pendingBypassCount = 0;
-          bypassHistoryCount = 0;
-          pendingBypassEventCount = 0;
-          needSave = true;
-        }
-      }
-    }
-    cmdHttp.end();
-  }
-
   if (needSave) {
     saveAllToFlashNow();
   }
+  return delNote;
 }
 
-bool transfer48hBottlesToFirebase(bool isManualTrigger) {
+// بائی پاس ہسٹری کی تمام پٹیاں فائر بیس میں بھیجنے کا فنکشن
+void syncBypassHistoryListToFirebase(WiFiClientSecure& client) {
+  String bypListUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/bypass_events_list.json?auth=" + FIREBASE_AUTH;
+  HTTPClient putByp;
+  putByp.setReuse(false);
+  putByp.setTimeout(6000);
+  if (putByp.begin(client, bypListUrl)) {
+    putByp.addHeader("Content-Type", "application/json");
+    if (bypassHistoryCount == 0) {
+      putByp.PUT("[]");
+    } else {
+      String arrJson = "[";
+      for (int i = 0; i < bypassHistoryCount; i++) {
+        if (i > 0) arrJson += ",";
+        unsigned long tsMs = bypassHistory[i].epoch > 100000 ? (bypassHistory[i].epoch * 1000UL) : millis();
+        float amt = bypassHistory[i].liters * pricePerLiterBypass;
+        arrJson += "{";
+        arrJson += "\"id\":" + String(bypassHistoryCount - i) + ",";
+        arrJson += "\"nozzle\":" + String(bypassHistory[i].nozzleNum) + ",";
+        arrJson += "\"liters\":" + String(bypassHistory[i].liters, 2) + ",";
+        arrJson += "\"amount\":" + String(amt, 2) + ",";
+        arrJson += "\"dateTime\":\"" + bypassHistory[i].dateTime + "\",";
+        arrJson += "\"duration\":\"" + bypassHistory[i].duration + "\",";
+        arrJson += "\"timestamp\":" + String(tsMs);
+        arrJson += "}";
+      }
+      arrJson += "]";
+      putByp.PUT(arrJson);
+    }
+    putByp.end();
+  }
+}
+
+bool transfer48hBottlesToFirebase(String triggerLabel, String adminPullNote = "") {
   if (WiFi.status() != WL_CONNECTED) {
-    lastTransferStatus = "وائی فائی آف لائن (ماڈول میموری میں محفوظ)";
+    lastTransferStatus = "وائی فائی آف لائن (فلیش میموری میں محفوظ)";
     return false;
   }
 
@@ -1301,16 +1441,23 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   double life19LLiters   = (double)snapLife19P / (double)ppl19;
   double lifeWashLiters  = (double)snapLifeWashP / (double)pplWash;
 
-  bool hasAnyPending = (total500 > 0 || total1500 > 0 || batch19LPulses > 0 || batchWashPulses > 0 || batchBypassLitersTotal >= 0.01 || batchWashCnt > 0 || pendingSessionCount > 0 || pendingBypassEventCount > 0);
-  if (!isManualTrigger && !hasAnyPending) {
-    saveAllToFlashNow();
-    lastTransferStatus = "کوئی نیا پینڈنگ ریکارڈ نہیں (0)";
-    return true;
-  }
-
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(6000);
+  client.setTimeout(7000);
+
+  // ہمیشہ بائی پاس ہسٹری کی مکمل پٹیاں فائر بیس میں اپ ڈیٹ رکھیں
+  syncBypassHistoryListToFirebase(client);
+
+  bool hasAnyPending = (total500 > 0 || total1500 > 0 || batch19LPulses > 0 || batchWashPulses > 0 || batchBypassLitersTotal >= 0.01 || batchWashCnt > 0 || pendingSessionCount > 0 || pendingBypassEventCount > 0);
+  if (!hasAnyPending) {
+    saveAllToFlashNow();
+    if (adminPullNote.length() > 0) {
+      lastTransferStatus = "✅ سنک مکمل (" + adminPullNote + ")";
+    } else {
+      lastTransferStatus = "✅ فائر بیس سے رابطہ OK — تمام پٹیاں و ڈیٹا اپ ڈیٹ ہیں";
+    }
+    return true;
+  }
 
   long existing500 = 0;
   long existing1500 = 0;
@@ -1322,17 +1469,18 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   long existingBypCnt = 0;
   String basePath = DB_URL + "/afuma_water/" + MACHINE_ID + "/bottles_48h_log.json?auth=" + FIREBASE_AUTH;
 
+  // 1. فائر بیس کا موجودہ ڈیٹا پڑھیں
   HTTPClient getHttp;
   getHttp.setReuse(false);
-  getHttp.setTimeout(6000);
+  getHttp.setTimeout(7000);
   if (!getHttp.begin(client, basePath)) {
-    lastTransferStatus = "فائر بیس رابطہ فیل (GET)";
+    lastTransferStatus = "فائر بیس رابطہ فیل (GET) — ڈیٹا محفوظ ہے";
     return false;
   }
   int getCode = getHttp.GET();
   if (getCode != 200) {
     getHttp.end();
-    lastTransferStatus = "فائر بیس ایرر GET: " + String(getCode);
+    lastTransferStatus = "فائر بیس ایرر GET: " + String(getCode) + " — ڈیٹا محفوظ ہے";
     return false;
   }
   String body = getHttp.getString();
@@ -1358,11 +1506,12 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   long updatedWashCnt = existingWashCnt + batchWashCnt;
   long updatedBypCnt = existingBypCnt + batchBypCnt;
 
+  // 2. نیا ڈیٹا فائر بیس میں بھیجیں
   HTTPClient patchHttp;
   patchHttp.setReuse(false);
-  patchHttp.setTimeout(6000);
+  patchHttp.setTimeout(7000);
   if (!patchHttp.begin(client, basePath)) {
-    lastTransferStatus = "فائر بیس رابطہ فیل (PATCH)";
+    lastTransferStatus = "فائر بیس رابطہ فیل (PATCH) — ڈیٹا محفوظ ہے";
     return false;
   }
   patchHttp.addHeader("Content-Type", "application/json");
@@ -1379,10 +1528,45 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   patchHttp.end();
 
   if (patchCode != 200 && patchCode != 204) {
-    lastTransferStatus = "فائر بیس ایرر PATCH: " + String(patchCode);
+    lastTransferStatus = "فائر بیس ایرر PATCH: " + String(patchCode) + " — ڈیٹا محفوظ ہے";
     return false;
   }
 
+  // 3. کنفرم 100% ویریفکیشن
+  HTTPClient verifyHttp;
+  verifyHttp.setReuse(false);
+  verifyHttp.setTimeout(7000);
+  if (!verifyHttp.begin(client, basePath)) {
+    lastTransferStatus = "⚠️ تصدیق نہ ہو سکی — ڈیٹا ماڈول میں محفوظ ہے";
+    return false;
+  }
+  int verifyCode = verifyHttp.GET();
+  if (verifyCode != 200) {
+    verifyHttp.end();
+    lastTransferStatus = "⚠️ تصدیق فیل (" + String(verifyCode) + ") — ڈیٹا محفوظ ہے";
+    return false;
+  }
+  String verifyBody = verifyHttp.getString();
+  verifyHttp.end();
+
+  long confirmed500 = getJsonLong(verifyBody, "total_500ml", -1L);
+  long confirmed1500 = getJsonLong(verifyBody, "total_1500ml", -1L);
+  double confirmed19L = getJsonDouble(verifyBody, "total_19l_liters", -1.0);
+  double confirmedWash = getJsonDouble(verifyBody, "total_wash_liters", -1.0);
+  double confirmedBypass = getJsonDouble(verifyBody, "total_bypass_liters", -1.0);
+
+  bool isVerified = (confirmed500 >= updated500) &&
+                    (confirmed1500 >= updated1500) &&
+                    (confirmed19L >= (updated19L - 0.05)) &&
+                    (confirmedWash >= (updatedWash - 0.05)) &&
+                    (confirmedBypass >= (updatedBypass - 0.05));
+
+  if (!isVerified) {
+    lastTransferStatus = "⚠️ فائر بیس 100% تصدیق نامکمل — ڈیٹا فلیش میں محفوظ ہے";
+    return false;
+  }
+
+  // 4. بیچ لاگ بھیجیں اور پینڈنگ صاف کریں
   String batchUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/sync_batches.json?auth=" + FIREBASE_AUTH;
   HTTPClient batchPost;
   batchPost.setReuse(false);
@@ -1395,7 +1579,7 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
 
     String bJson = "{";
     bJson += "\"dateTime\":\"" + dtNow + "\",";
-    bJson += "\"trigger\":\"" + String(isManualTrigger ? "Manual Sync" : "Auto 6h") + "\",";
+    bJson += "\"trigger\":\"" + triggerLabel + "\",";
     bJson += "\"batch_500ml\":" + String(total500) + ",";
     bJson += "\"batch_1500ml\":" + String(total1500) + ",";
     bJson += "\"batch_19l_liters\":" + String(batch19LLiters, 2) + ",";
@@ -1510,8 +1694,11 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   }
 
   saveAllToFlashNow();
-  lastTransferStatus = "✅ منتقل (500:+" + String(total500) + ", 1500:+" + String(total1500) +
+  lastTransferStatus = "✅ 100% کنفرم منتقل (500:+" + String(total500) + ", 1500:+" + String(total1500) +
                        ", 19L:+" + String(batch19LLiters, 2) + "L, Wash:#" + String(batchWashCnt) + ")";
+  if (adminPullNote.length() > 0) {
+    lastTransferStatus += " | " + adminPullNote;
+  }
   return true;
 }
 
@@ -1603,7 +1790,6 @@ String buildOfflineAppHtml() {
   .cycle-pill.amber { background: #b45309; }
   .cycle-pill.red { background: #b91c1c; }
 
-  .bypass-note { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 10px; padding: 8px 10px; font-size: 11.5px; font-weight: 800; margin-bottom: 9px; line-height: 1.5; }
   .byp-box-life { background: #fef2f2; border: 1.5px solid #fca5a5; border-radius: 12px; padding: 10px; text-align: center; }
   .byp-box-pend { background: #fffbeb; border: 1.5px solid #fcd34d; border-radius: 12px; padding: 10px; text-align: center; }
 
@@ -1668,7 +1854,7 @@ String buildOfflineAppHtml() {
     <span class="acc-pill"><span id="pillBotSummary">0 / 0</span> <span class="arr">▼</span></span>
   </button>
   <div id="secBottles" class="acc-body">
-    <div class="sec-title">🔒 ماڈول کی مستقل میموری بیک اپ (کبھی زیرو نہیں ہوگا):</div>
+    <div class="sec-title">🔒 ماڈول کی مستقل میموری بیک اپ (ایڈمن سے ڈیلیٹ تک محفوظ):</div>
     <div class="top-counters">
       <div class="cnt-box life-box">
         <div class="cnt-label">کل بیک اپ 500 ml</div>
@@ -1680,7 +1866,7 @@ String buildOfflineAppHtml() {
       </div>
     </div>
 
-    <div class="sec-title">⏳ ایڈمن پینل میں جانے کے لیے جمع بوتلیں (ہر 6 گھنٹے بعد):</div>
+    <div class="sec-title">⏳ ایڈمن پینل میں جانے کے لیے جمع بوتلیں (100% کنفرم ٹرانسفر تک محفوظ):</div>
     <div class="top-counters" style="margin-bottom:0;">
       <div class="cnt-box">
         <div class="cnt-label">پینڈنگ 500 ml</div>
@@ -1732,7 +1918,7 @@ String buildOfflineAppHtml() {
         <div class="w-mini-sub" id="life19LPulses">پلس: 0</div>
       </div>
       <div class="w-mini-box" style="background:#fff7ed; border-color:#fed7aa;">
-        <div class="w-mini-lbl" style="color:#c2410c;">پینڈنگ 19 لیٹر (6h)</div>
+        <div class="w-mini-lbl" style="color:#c2410c;">پینڈنگ 19 لیٹر (1h)</div>
         <div class="w-mini-val" style="color:#9a3412;">
           <span style="direction:ltr;" id="pend19L">0.00 L</span>
           <span class="cycle-pill amber" id="pend19LCnt">گنتی: 0</span>
@@ -1766,7 +1952,7 @@ String buildOfflineAppHtml() {
         <div class="w-mini-sub" id="lifeWashPulses">پلس: 0</div>
       </div>
       <div class="w-mini-box" style="background:#fff7ed; border-color:#fdba74;">
-        <div class="w-mini-lbl" style="color:#c2410c;">پینڈنگ واشنگ (6h)</div>
+        <div class="w-mini-lbl" style="color:#c2410c;">پینڈنگ واشنگ (1h)</div>
         <div class="w-mini-val" style="color:#9a3412;">
           <span style="direction:ltr;" id="pendWash">0.00 L</span>
           <span class="cycle-pill" id="pendWashCnt">گنتی: 0</span>
@@ -1795,7 +1981,7 @@ String buildOfflineAppHtml() {
         </div>
       </div>
       <div class="byp-box-pend">
-        <div class="w-mini-lbl" style="color:#b45309;">پینڈنگ بائی پاس (6h ٹرانسفر)</div>
+        <div class="w-mini-lbl" style="color:#b45309;">پینڈنگ بائی پاس (1h ٹرانسفر)</div>
         <div class="w-mini-val" style="color:#92400e; font-size:19px;">
           <span style="direction:ltr;" id="pendBypassL">0.00 L</span>
           <span class="cycle-pill amber" id="pendBypCnt">گنتی: 0</span>
@@ -2212,10 +2398,14 @@ void handleStatus() {
 }
 
 void handleSyncNow() {
-  downloadSettingsFromAdmin();
-  bool ok = transfer48hBottlesToFirebase(true);
+  String delNote = checkRemoteDeletesOnly();
+  bool ok = transfer48hBottlesToFirebase("Manual Sync", delNote);
+  String pullNote = downloadSettingsFromAdmin();
   if (ok) {
     transferWindowStartMs = millis();
+    if (pullNote.length() > 0 && lastTransferStatus.indexOf(pullNote) < 0) {
+      lastTransferStatus += " | " + pullNote;
+    }
   }
   String json = "{\"ok\":" + String(ok ? "true" : "false") + ",\"msg\":\"" + lastTransferStatus + "\"}";
   server.send(200, "application/json", json);
@@ -2326,10 +2516,18 @@ void loop() {
     WiFi.begin(HOME_SSID, HOME_PASS);
   }
 
-  if (!initialAdminSyncDone && WiFi.status() == WL_CONNECTED) {
-    initialAdminSyncDone = true;
-    lastDownloadSettingsMs = now;
-    downloadSettingsFromAdmin();
+  if (!bootTransferCompleted && WiFi.status() == WL_CONNECTED) {
+    if (lastFailedTransferRetryMs == 0 || (now - lastFailedTransferRetryMs) >= 15000UL) {
+      lastFailedTransferRetryMs = now;
+      String delNote = checkRemoteDeletesOnly();
+      if (transfer48hBottlesToFirebase("Power-On Auto", delNote)) {
+        bootTransferCompleted = true;
+        transferWindowStartMs = millis();
+        lastFailedTransferRetryMs = 0;
+        lastDownloadSettingsMs = millis();
+        downloadSettingsFromAdmin();
+      }
+    }
   }
 
   if (bypassFlashDirty) {
@@ -2338,18 +2536,22 @@ void loop() {
     if (!anyOpen) saveAllToFlashNow();
   }
 
-  if (now - lastDownloadSettingsMs >= DOWNLOAD_INTERVAL_MS) {
+  if (bootTransferCompleted && (now - lastDownloadSettingsMs >= DOWNLOAD_INTERVAL_MS)) {
     lastDownloadSettingsMs = now;
     downloadSettingsFromAdmin();
   }
 
-  if ((now - transferWindowStartMs) >= TRANSFER_INTERVAL_MS) {
+  if (bootTransferCompleted && ((now - transferWindowStartMs) >= TRANSFER_INTERVAL_MS)) {
     if (lastFailedTransferRetryMs == 0 || (now - lastFailedTransferRetryMs) >= 60000UL) {
       lastFailedTransferRetryMs = now;
-      if (transfer48hBottlesToFirebase(false)) {
+      String delNote = checkRemoteDeletesOnly();
+      if (transfer48hBottlesToFirebase("Auto 1h", delNote)) {
         transferWindowStartMs = millis();
         lastFailedTransferRetryMs = 0;
+        lastDownloadSettingsMs = millis();
+        downloadSettingsFromAdmin();
       }
     }
   }
 }
+    
