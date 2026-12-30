@@ -3,7 +3,6 @@
 #include <DNSServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
-#include <ArduinoJson.h>
 #include <Preferences.h>
 #include <nvs_flash.h>
 #include <time.h>
@@ -24,10 +23,9 @@ const String FIREBASE_AUTH = "AIzaSyBGRG9bq50l7iJScFE4GDJY_YLIiqrl9-s";
 // ٹائمرز
 const unsigned long TRANSFER_INTERVAL_MS    = 6UL * 60UL * 60UL * 1000UL; // ہر 6 گھنٹے بعد فائر بیس میں ڈیٹا ٹرانسفر
 const unsigned long DOWNLOAD_INTERVAL_MS    = 2UL * 60UL * 60UL * 1000UL; // ہر 2 گھنٹے بعد ایڈمن سے سیٹنگز اور کمانڈز ڈاؤن لوڈ
-const unsigned long WASH_FLASH_SAVE_MS      = 4000UL;                     // واشنگ سینسر رکنے کے 4 سیکنڈ بعد فوری فلیش سیو
-const unsigned long VALVE_19L_STOP_MS       = 3500UL;                     // 19 لیٹر والو بند ہونے کے 3.5 سیکنڈ بعد ٹرانزیکشن بنے گی
-const unsigned long BYPASS_STOP_MS          = 3500UL;                     // بغیر والو فلو رکنے کے 3.5 سیکنڈ بعد بائی پاس الرٹ بنے گا
-const unsigned long VALVE_CLOSE_GRACE_MS    = 1500UL;                     // نارمل والو بند ہونے کے 1.5 سیکنڈ تک قطرے نظر انداز
+const unsigned long WASH_SESSION_STOP_MS    = 1000UL;                     // واشنگ کی سپیڈ تیز ہے: 1 سیکنڈ بہاؤ رکنے پر 1 گنتی مکمل
+const unsigned long VALVE_19L_STOP_MS       = 3000UL;                     // 19 لیٹر والو بند ہونے کے 3 سیکنڈ بعد 1 گنتی اور ٹرانزیکشن مکمل
+const unsigned long BYPASS_SESSION_STOP_MS  = 1200UL;                     // بائی پاس بہاؤ رکنے کے 1.2 سیکنڈ بعد 1 گنتی اور ہسٹری مکمل
 
 // 4. ہارڈویئر پنز (ESP32-S3 میپنگ)
 #define PUSH_BTN_1_6_PIN 1      // پش بٹن 1: نوزلز 1 تا 6 کے لیے (GND پر LOW)
@@ -37,16 +35,19 @@ const unsigned long VALVE_CLOSE_GRACE_MS    = 1500UL;                     // ن�
 #define FLOW_19L_PIN 3          // 19 لیٹر فلو سینسر پن: 3
 #define FLOW_WASH_PIN 46        // واشنگ فلو سینسر پن: 46
 
-// 19 لیٹر اور واشنگ سینسر کے لیے 1 لیٹر کی ڈیفالٹ پلسز اور ریٹ
-volatile int pulsesPerLiter19L = 450;
-volatile int pulsesPerLiterWash = 450;
-float pricePerLiter19L = 5.0;   // ایڈمن پینل سے اپڈیٹ ہونے والا فی لیٹر ریٹ
+// 19 لیٹر، واشنگ اور بائی پاس کے لیے ایڈمن سے آنے والے پلسز اور ریٹس
+volatile int pulsesPerLiter19L    = 450;
+volatile int pulsesPerLiterWash   = 450;
+volatile int pulsesPerLiterBypass = 0;   // 0 ہو تو ہر نوزل کے اپنے 1500ml ریٹ سے، ورنہ ایڈمن والے پلس ریٹ سے
+float pricePerLiter19L            = 5.0; // ایڈمن سے 19 لیٹر ریٹ
+float pricePerLiterWash           = 0.0; // ایڈمن سے واشنگ ریٹ
+float pricePerLiterBypass         = 0.0; // ایڈمن سے بائی پاس ریٹ
 
 // ایڈمن پینل ریموٹ لاک اسٹیٹس
 bool side1Enabled = true;  // نوزلز 1 تا 6
 bool side2Enabled = true;  // نوزلز 7 تا 12
 
-// ایڈمن ریموٹ ری سیٹ ٹائم اسٹیمپس (تاکہ ایک ہی کمانڈ دو بار نہ چلے)
+// ایڈمن ریموٹ ری سیٹ ٹائم اسٹیمپس
 unsigned long lastAckResetBottles = 0;
 unsigned long lastAckReset19LWash = 0;
 unsigned long lastAckResetBypass  = 0;
@@ -61,15 +62,29 @@ const int SENSOR_PINS[12] = {
   38, 39, 40, 41, 42, 47   // فلو سینسر 7 تا فلو سینسر 12
 };
 
-const unsigned long NOZZLE_MIN_PULSE_US = 600;
-const unsigned long BTN_DEBOUNCE_MS = 50;
+// 12 نوزلز کے لیے سخت اینٹی نوائز فلٹر
+const unsigned long MIN_VALID_LOW_US     = 3500UL;  // سگنل کم از کم 3.5ms تک مسلسل LOW رہے
+const unsigned long MIN_VALID_HIGH_US    = 2500UL;  // پچھلی پلس کے بعد کم از کم 2.5ms تک HIGH رہا ہو
+const unsigned long MIN_PULSE_PERIOD_US  = 9000UL;  // دو پلسز کے درمیان کم از کم 9ms وقفہ
+
+// 19 لیٹر اور تیز واشنگ سینسر کے لیے الگ تیز فلٹر
+const unsigned long AUX_MIN_LOW_US       = 1000UL;  // 1.0ms LOW (تیز واشنگ کے لیے)
+const unsigned long AUX_MIN_HIGH_US      = 800UL;   // 0.8ms HIGH
+const unsigned long AUX_MIN_PERIOD_US    = 2500UL;  // 2.5ms وقفہ
+
+const unsigned long BTN_DEBOUNCE_MS      = 60UL;
+
+// بائی پاس تصدیق کی شرائط
+const int BYPASS_VERIFY_PULSES           = 35;     // کم از کم 35 مسلسل تیز پلسز آئیں تب ہی بائی پاس گنا جائے
+const unsigned long BYPASS_MAX_GAP_MS    = 140UL;  // دو پلسز میں 140ms سے زیادہ وقفہ آئے تو شور سمجھ کر زیرو کر دے
+const unsigned long VALVE_CLOSE_GUARD_MS = 2500UL; // والو بند ہونے کے 2.5 سیکنڈ بعد تک پائپ کے دباؤ کو بائی پاس نہ گنے
 
 Preferences prefs;
 WebServer server(80);
 DNSServer dnsServer;
 const byte DNS_PORT = 53;
 
-// 12 نوزلز کا نارمل ڈیٹا
+// 12 نوزلز کا نارمل ڈیٹا (لوکل سیٹنگز کے ساتھ محفوظ)
 volatile long nozzleActivePulses[12] = {0};
 volatile int nozzleTargetPulses[12] = {0};
 volatile int nozzleSelectedMl[12] = {500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500};
@@ -78,17 +93,37 @@ volatile long nozzleBottles500[12] = {0};
 volatile long nozzleBottles1500[12] = {0};
 volatile bool nozzleIsOn[12] = {false};
 volatile bool nozzleStopRequested[12] = {false};
-volatile unsigned long lastNozzlePulseMicros[12] = {0};
-volatile unsigned long nozzleLastOffMillis[12] = {0};
 
-// 12 نوزلز ڈائریکٹ فلو / بغیر والو بائی پاس ڈیٹا
+// پلس ویریفکیشن اسٹیٹ
+volatile unsigned long nzLowStartUs[12] = {0};
+volatile unsigned long nzHighStartUs[12] = {0};
+volatile bool nzPinWasLow[12] = {false};
+volatile unsigned long lastNozzlePulseMicros[12] = {0};
+volatile unsigned long lastValveCloseMs[12] = {0};
+
+volatile unsigned long low19LStartUs = 0;
+volatile unsigned long high19LStartUs = 0;
+volatile bool pin19LWasLow = false;
+
+volatile unsigned long lowWashStartUs = 0;
+volatile unsigned long highWashStartUs = 0;
+volatile bool pinWashWasLow = false;
+
+// بائی پاس ریکارڈ اور گنتی (Cycle Count)
 volatile long nozzleBypassLifePulses[12] = {0};
 volatile long nozzleBypassPendPulses[12] = {0};
-volatile unsigned long lastBypassPulseMillis[12] = {0};
-bool bypassSessionActive[12] = {false};
-long bypassSessionStartPulses[12] = {0};
-unsigned long bypassSessionStartMs[12] = {0};
-String bypassSessionStartDt[12];
+long lifetimeBypassCount = 0;
+long pendingBypassCount  = 0;
+
+volatile int bypassCandidatePulses[12] = {0};
+volatile unsigned long bypassLastPulseMs[12] = {0};
+volatile bool bypassVerifiedActive[12] = {false};
+
+bool nzBypassSessionOpen[12] = {false};
+long nzBypassSessionStartPulses[12] = {0};
+unsigned long nzBypassSessionStartMs[12] = {0};
+String nzBypassSessionStartDt[12];
+volatile bool bypassFlashDirty = false;
 
 struct BypassEvent {
   int nozzleNum;
@@ -113,18 +148,25 @@ int bypassHistoryCount = 0;
 BypassEvent pendingBypassEvents[MAX_BYPASS_EVENTS];
 int pendingBypassEventCount = 0;
 
-// 19 لیٹر اور واشنگ فلو سینسرز کا الگ ڈیٹا
+// 19 لیٹر فلو سینسر کا ڈیٹا اور گنتی (Cycle Count)
 volatile long pending19LPulses = 0;
 volatile long lifetime19LPulses = 0;
+long lifetime19LCount = 0;
+long pending19LCount  = 0;
 volatile unsigned long last19LPulseMicros = 0;
 volatile unsigned long last19LPulseMillis = 0;
 long lastSavedLifetime19LPulses = 0;
 
+// واشنگ فلو سینسر کا ڈیٹا اور گنتی (Cycle Count)
 volatile long pendingWashPulses = 0;
 volatile long lifetimeWashPulses = 0;
+long lifetimeWashCount = 0;
+long pendingWashCount  = 0;
 volatile unsigned long lastWashPulseMicros = 0;
 volatile unsigned long lastWashPulseMillis = 0;
 volatile bool washFlashDirty = false;
+bool washSessionActive = false;
+long sessionStartLifetimeWashPulses = 0;
 
 // 19 لیٹر والو سیشن ٹریکنگ
 bool valve19LSessionActive = false;
@@ -166,10 +208,10 @@ String last19LTxTime = "ابھی کوئی ٹرانزیکشن نہیں";
 volatile long moduleLifetime500 = 0;
 volatile long moduleLifetime1500 = 0;
 
-int nozzlePulses500[12] = {225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225};
-int nozzlePulses1500[12] = {675, 675, 675, 675, 675, 675, 675, 675, 675, 675, 675, 675};
+int nozzlePulses500[12] = {250, 250, 250, 250, 250, 250, 280, 280, 280, 280, 280, 280};
+int nozzlePulses1500[12] = {830, 830, 830, 830, 830, 830, 880, 880, 880, 880, 880, 880};
 
-// مستقل فلیش میموری ڈھانچہ
+// مستقل فلیش میموری ڈھانچہ (v10)
 struct FlashBackupData {
   uint32_t magic;
   bool side1Enabled;
@@ -181,14 +223,23 @@ struct FlashBackupData {
   long moduleLifetime1500;
   int pulsesPerLiter19L;
   int pulsesPerLiterWash;
+  int pulsesPerLiterBypass;
   float pricePerLiter19L;
+  float pricePerLiterWash;
+  float pricePerLiterBypass;
   float last19LTxLiters;
   float last19LTxAmount;
   char last19LTxTime[32];
   long lifetime19LPulses;
   long pending19LPulses;
+  long lifetime19LCount;
+  long pending19LCount;
   long lifetimeWashPulses;
   long pendingWashPulses;
+  long lifetimeWashCount;
+  long pendingWashCount;
+  long lifetimeBypassCount;
+  long pendingBypassCount;
   long nozzleBottles500[12];
   long nozzleBottles1500[12];
   int nozzlePulses500[12];
@@ -198,7 +249,7 @@ struct FlashBackupData {
   long nozzleBypassPendPulses[12];
 };
 
-const uint32_t FLASH_MAGIC = 0xAF042026;
+const uint32_t FLASH_MAGIC = 0xAF102026;
 bool flashWriteOk = true;
 
 // پش بٹن ڈی باؤنس
@@ -216,6 +267,67 @@ bool initialAdminSyncDone = false;
 String lastTransferStatus = "تیار (ہر 6 گھنٹے بعد فائر بیس سیو)";
 
 portMUX_TYPE counterMux = portMUX_INITIALIZER_UNLOCKED;
+
+double getNozzleBypassPPL(int idx) {
+  if (pulsesPerLiterBypass > 0) {
+    return (double)pulsesPerLiterBypass;
+  }
+  if (nozzlePulses1500[idx] > 0) {
+    return (double)nozzlePulses1500[idx] / 1.5;
+  }
+  if (nozzlePulses500[idx] > 0) {
+    return (double)nozzlePulses500[idx] * 2.0;
+  }
+  return 550.0;
+}
+
+String extractJsonRawValue(const String& json, const String& key) {
+  String searchKey = "\"" + key + "\"";
+  int idx = json.indexOf(searchKey);
+  if (idx < 0) return "";
+  int colon = json.indexOf(':', idx + searchKey.length());
+  if (colon < 0) return "";
+  int start = colon + 1;
+  while (start < (int)json.length() && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) {
+    start++;
+  }
+  if (start >= (int)json.length()) return "";
+  if (json[start] == '"') {
+    int endQ = json.indexOf('"', start + 1);
+    if (endQ < 0) return "";
+    return json.substring(start + 1, endQ);
+  }
+  int end = start;
+  while (end < (int)json.length() && json[end] != ',' && json[end] != '}' && json[end] != ']' && json[end] != ' ' && json[end] != '\r' && json[end] != '\n') {
+    end++;
+  }
+  return json.substring(start, end);
+}
+
+long getJsonLong(const String& json, const String& key, long defVal) {
+  String v = extractJsonRawValue(json, key);
+  if (v.length() == 0 || v == "null") return defVal;
+  return v.toInt();
+}
+
+unsigned long getJsonULong(const String& json, const String& key, unsigned long defVal) {
+  String v = extractJsonRawValue(json, key);
+  if (v.length() == 0 || v == "null") return defVal;
+  return strtoul(v.c_str(), NULL, 10);
+}
+
+double getJsonDouble(const String& json, const String& key, double defVal) {
+  String v = extractJsonRawValue(json, key);
+  if (v.length() == 0 || v == "null") return defVal;
+  return v.toDouble();
+}
+
+bool getJsonBool(const String& json, const String& key, bool defVal) {
+  String v = extractJsonRawValue(json, key);
+  if (v == "true") return true;
+  if (v == "false") return false;
+  return defVal;
+}
 
 String getPKDateTimeString() {
   struct tm timeinfo;
@@ -249,11 +361,16 @@ void applyValveHardware(int idx, bool turnOn) {
   if (turnOn && !isNozzleAllowedByAdmin(idx)) {
     turnOn = false;
   }
-  if (!turnOn && nozzleIsOn[idx]) {
-    nozzleLastOffMillis[idx] = millis();
-  }
+  bool wasOn = nozzleIsOn[idx];
   nozzleIsOn[idx] = turnOn;
   digitalWrite(VALVE_PINS[idx], turnOn ? LOW : HIGH);
+
+  if (turnOn) {
+    bypassCandidatePulses[idx] = 0;
+    bypassVerifiedActive[idx] = false;
+  } else if (wasOn) {
+    lastValveCloseMs[idx] = millis();
+  }
 }
 
 void setValveState(int idx, bool turnOn) {
@@ -269,10 +386,11 @@ void setValveState(int idx, bool turnOn) {
   if (turnOn) {
     int ml = nozzleSelectedMl[idx];
     int target = (ml == 1500) ? nozzlePulses1500[idx] : nozzlePulses500[idx];
-    if (target <= 0) target = 225;
+    if (target <= 0) target = 250;
     nozzleActiveRunMl[idx] = ml;
     nozzleTargetPulses[idx] = target;
     nozzleActivePulses[idx] = 0;
+    nzPinWasLow[idx] = false;
     applyValveHardware(idx, true);
   } else {
     nozzleActivePulses[idx] = 0;
@@ -299,49 +417,112 @@ void enforceAdminSideLocks() {
 
 void IRAM_ATTR handleNozzlePulse(int idx) {
   unsigned long nowUs = micros();
-  if ((nowUs - lastNozzlePulseMicros[idx]) < NOZZLE_MIN_PULSE_US) return;
-  if (digitalRead(SENSOR_PINS[idx]) != LOW) return;
+  int pinState = digitalRead(SENSOR_PINS[idx]);
+
+  if (pinState == LOW) {
+    if (!nzPinWasLow[idx]) {
+      if ((nowUs - nzHighStartUs[idx]) < MIN_VALID_HIGH_US) {
+        return;
+      }
+      nzPinWasLow[idx] = true;
+      nzLowStartUs[idx] = nowUs;
+    }
+    return;
+  }
+
+  nzHighStartUs[idx] = nowUs;
+  if (!nzPinWasLow[idx]) return;
+  nzPinWasLow[idx] = false;
+
+  if ((nowUs - nzLowStartUs[idx]) < MIN_VALID_LOW_US) return;
+  if ((nowUs - lastNozzlePulseMicros[idx]) < MIN_PULSE_PERIOD_US) return;
 
   lastNozzlePulseMicros[idx] = nowUs;
+  unsigned long nowMs = millis();
 
   if (nozzleIsOn[idx] && !nozzleStopRequested[idx]) {
-    // نارمل بوتل فلنگ موڈ (والو آن ہے)
     nozzleActivePulses[idx]++;
     if (nozzleTargetPulses[idx] > 0 && nozzleActivePulses[idx] >= nozzleTargetPulses[idx]) {
       nozzleStopRequested[idx] = true;
       nozzleIsOn[idx] = false;
-      nozzleLastOffMillis[idx] = millis();
+      lastValveCloseMs[idx] = nowMs;
       digitalWrite(VALVE_PINS[idx], HIGH);
     }
-  } else if (!nozzleIsOn[idx] && !nozzleStopRequested[idx]) {
-    // والو بند (OFF) ہے -> اگر 1.5 سیکنڈ سے زیادہ گزر چکے ہیں تو ڈائریکٹ بائی پاس فلو گنیں
-    unsigned long nowMs = millis();
-    if ((nowMs - nozzleLastOffMillis[idx]) >= VALVE_CLOSE_GRACE_MS) {
-      nozzleBypassLifePulses[idx]++;
-      nozzleBypassPendPulses[idx]++;
-      lastBypassPulseMillis[idx] = nowMs;
+    return;
+  }
+
+  if ((nowMs - lastValveCloseMs[idx]) < VALVE_CLOSE_GUARD_MS) return;
+
+  if ((nowMs - bypassLastPulseMs[idx]) > BYPASS_MAX_GAP_MS) {
+    bypassCandidatePulses[idx] = 0;
+    bypassVerifiedActive[idx] = false;
+  }
+
+  bypassLastPulseMs[idx] = nowMs;
+  bypassCandidatePulses[idx]++;
+
+  if (!bypassVerifiedActive[idx]) {
+    if (bypassCandidatePulses[idx] >= BYPASS_VERIFY_PULSES) {
+      bypassVerifiedActive[idx] = true;
+      nozzleBypassLifePulses[idx] += bypassCandidatePulses[idx];
+      nozzleBypassPendPulses[idx] += bypassCandidatePulses[idx];
+      bypassFlashDirty = true;
     }
+  } else {
+    nozzleBypassLifePulses[idx]++;
+    nozzleBypassPendPulses[idx]++;
+    bypassFlashDirty = true;
   }
 }
 
 void IRAM_ATTR isrFlow19L() {
   unsigned long nowUs = micros();
-  if ((nowUs - last19LPulseMicros) < NOZZLE_MIN_PULSE_US) return;
-  if (digitalRead(FLOW_19L_PIN) != LOW) return;
+  int pinState = digitalRead(FLOW_19L_PIN);
+
+  if (pinState == LOW) {
+    if (!pin19LWasLow) {
+      if ((nowUs - high19LStartUs) < AUX_MIN_HIGH_US) return;
+      pin19LWasLow = true;
+      low19LStartUs = nowUs;
+    }
+    return;
+  }
+
+  high19LStartUs = nowUs;
+  if (!pin19LWasLow) return;
+  pin19LWasLow = false;
+
+  if ((nowUs - low19LStartUs) < AUX_MIN_LOW_US) return;
+  if ((nowUs - last19LPulseMicros) < AUX_MIN_PERIOD_US) return;
+
   last19LPulseMicros = nowUs;
   last19LPulseMillis = millis();
-
   pending19LPulses++;
   lifetime19LPulses++;
 }
 
 void IRAM_ATTR isrFlowWash() {
   unsigned long nowUs = micros();
-  if ((nowUs - lastWashPulseMicros) < NOZZLE_MIN_PULSE_US) return;
-  if (digitalRead(FLOW_WASH_PIN) != LOW) return;
+  int pinState = digitalRead(FLOW_WASH_PIN);
+
+  if (pinState == LOW) {
+    if (!pinWashWasLow) {
+      if ((nowUs - highWashStartUs) < AUX_MIN_HIGH_US) return;
+      pinWashWasLow = true;
+      lowWashStartUs = nowUs;
+    }
+    return;
+  }
+
+  highWashStartUs = nowUs;
+  if (!pinWashWasLow) return;
+  pinWashWasLow = false;
+
+  if ((nowUs - lowWashStartUs) < AUX_MIN_LOW_US) return;
+  if ((nowUs - lastWashPulseMicros) < AUX_MIN_PERIOD_US) return;
+
   lastWashPulseMicros = nowUs;
   lastWashPulseMillis = millis();
-
   pendingWashPulses++;
   lifetimeWashPulses++;
   washFlashDirty = true;
@@ -360,7 +541,6 @@ void IRAM_ATTR nzISR9()  { handleNozzlePulse(9); }
 void IRAM_ATTR nzISR10() { handleNozzlePulse(10); }
 void IRAM_ATTR nzISR11() { handleNozzlePulse(11); }
 
-// پکا اور فوری فلیش سیو
 void saveAllToFlashNow() {
   FlashBackupData data;
   memset(&data, 0, sizeof(FlashBackupData));
@@ -371,15 +551,25 @@ void saveAllToFlashNow() {
   data.lastAckReset19LWash = lastAckReset19LWash;
   data.lastAckResetBypass  = lastAckResetBypass;
   data.pricePerLiter19L = pricePerLiter19L;
+  data.pricePerLiterWash = pricePerLiterWash;
+  data.pricePerLiterBypass = pricePerLiterBypass;
   data.last19LTxLiters = last19LTxLiters;
   data.last19LTxAmount = last19LTxAmount;
   strncpy(data.last19LTxTime, last19LTxTime.c_str(), sizeof(data.last19LTxTime) - 1);
+
+  data.lifetime19LCount = lifetime19LCount;
+  data.pending19LCount  = pending19LCount;
+  data.lifetimeWashCount = lifetimeWashCount;
+  data.pendingWashCount  = pendingWashCount;
+  data.lifetimeBypassCount = lifetimeBypassCount;
+  data.pendingBypassCount  = pendingBypassCount;
 
   portENTER_CRITICAL(&counterMux);
   data.moduleLifetime500 = moduleLifetime500;
   data.moduleLifetime1500 = moduleLifetime1500;
   data.pulsesPerLiter19L = pulsesPerLiter19L;
   data.pulsesPerLiterWash = pulsesPerLiterWash;
+  data.pulsesPerLiterBypass = pulsesPerLiterBypass;
   data.lifetime19LPulses = lifetime19LPulses;
   data.pending19LPulses = pending19LPulses;
   data.lifetimeWashPulses = lifetimeWashPulses;
@@ -395,12 +585,13 @@ void saveAllToFlashNow() {
     data.nozzleBypassPendPulses[i] = nozzleBypassPendPulses[i];
   }
   washFlashDirty = false;
+  bypassFlashDirty = false;
   portEXIT_CRITICAL(&counterMux);
 
-  if (!prefs.begin("afuma_v4", false)) {
+  if (!prefs.begin("afuma_v10", false)) {
     nvs_flash_erase();
     nvs_flash_init();
-    if (!prefs.begin("afuma_v4", false)) {
+    if (!prefs.begin("afuma_v10", false)) {
       flashWriteOk = false;
       return;
     }
@@ -417,7 +608,6 @@ void saveAllToFlashNow() {
     lastSavedLifetime19LPulses = data.lifetime19LPulses;
   }
 
-  // 19 لیٹر پینڈنگ سیشنز محفوظ کریں
   prefs.putInt("sess_cnt", pendingSessionCount);
   if (pendingSessionCount > 0) {
     Flow19SessionPacked packed[MAX_PENDING_SESSIONS];
@@ -435,7 +625,6 @@ void saveAllToFlashNow() {
     prefs.remove("sess_blob");
   }
 
-  // 19 لیٹر مستقل ہسٹری لسٹ محفوظ کریں
   prefs.putInt("hist_cnt", historySessionCount);
   if (historySessionCount > 0) {
     Flow19SessionPacked hPacked[MAX_HISTORY_SESSIONS];
@@ -453,7 +642,6 @@ void saveAllToFlashNow() {
     prefs.remove("hist_blob");
   }
 
-  // بائی پاس ہسٹری لسٹ محفوظ کریں
   prefs.putInt("byp_cnt", bypassHistoryCount);
   if (bypassHistoryCount > 0) {
     BypassEventPacked bPacked[MAX_BYPASS_EVENTS];
@@ -473,51 +661,135 @@ void saveAllToFlashNow() {
   prefs.end();
 }
 
-// پاور آن ہونے پر مستقل میموری سے تمام ڈیٹا لوڈ کرنا
 void loadSavedDataFromFlash() {
-  bool loadedFromV4 = false;
+  const char* ns = "afuma_v10";
+  bool hasNew = false;
+  if (prefs.begin("afuma_v10", true)) {
+    hasNew = (prefs.getBytesLength("sys_data") == sizeof(FlashBackupData));
+    prefs.end();
+  }
+  if (!hasNew) ns = "afuma_v9";
 
-  if (prefs.begin("afuma_v4", false)) {
-    FlashBackupData data;
-    size_t len = prefs.getBytesLength("sys_data");
+  bool isV10 = (strcmp(ns, "afuma_v10") == 0);
 
-    if (len == sizeof(FlashBackupData)) {
-      prefs.getBytes("sys_data", &data, sizeof(FlashBackupData));
-      if (data.magic == FLASH_MAGIC) {
-        loadedFromV4 = true;
-        side1Enabled = data.side1Enabled;
-        side2Enabled = data.side2Enabled;
-        lastAckResetBottles = data.lastAckResetBottles;
-        lastAckReset19LWash = data.lastAckReset19LWash;
-        lastAckResetBypass  = data.lastAckResetBypass;
-        pricePerLiter19L = (data.pricePerLiter19L >= 0) ? data.pricePerLiter19L : 5.0;
-        last19LTxLiters = (data.last19LTxLiters >= 0) ? data.last19LTxLiters : 0.0;
-        last19LTxAmount = (data.last19LTxAmount >= 0) ? data.last19LTxAmount : 0.0;
-        if (strlen(data.last19LTxTime) > 0) last19LTxTime = String(data.last19LTxTime);
+  if (prefs.begin(ns, false)) {
+    if (isV10) {
+      FlashBackupData data;
+      size_t len = prefs.getBytesLength("sys_data");
+      if (len == sizeof(FlashBackupData)) {
+        prefs.getBytes("sys_data", &data, sizeof(FlashBackupData));
+        if (data.magic == FLASH_MAGIC) {
+          side1Enabled = data.side1Enabled;
+          side2Enabled = data.side2Enabled;
+          lastAckResetBottles = data.lastAckResetBottles;
+          lastAckReset19LWash = data.lastAckReset19LWash;
+          lastAckResetBypass  = data.lastAckResetBypass;
+          pricePerLiter19L = (data.pricePerLiter19L >= 0) ? data.pricePerLiter19L : 5.0;
+          pricePerLiterWash = (data.pricePerLiterWash >= 0) ? data.pricePerLiterWash : 0.0;
+          pricePerLiterBypass = (data.pricePerLiterBypass >= 0) ? data.pricePerLiterBypass : 0.0;
+          last19LTxLiters = (data.last19LTxLiters >= 0) ? data.last19LTxLiters : 0.0;
+          last19LTxAmount = (data.last19LTxAmount >= 0) ? data.last19LTxAmount : 0.0;
+          if (strlen(data.last19LTxTime) > 0) last19LTxTime = String(data.last19LTxTime);
 
-        moduleLifetime500 = (data.moduleLifetime500 >= 0) ? data.moduleLifetime500 : 0;
-        moduleLifetime1500 = (data.moduleLifetime1500 >= 0) ? data.moduleLifetime1500 : 0;
-        pulsesPerLiter19L = (data.pulsesPerLiter19L > 0) ? data.pulsesPerLiter19L : 450;
-        pulsesPerLiterWash = (data.pulsesPerLiterWash > 0) ? data.pulsesPerLiterWash : 450;
+          moduleLifetime500 = (data.moduleLifetime500 >= 0) ? data.moduleLifetime500 : 0;
+          moduleLifetime1500 = (data.moduleLifetime1500 >= 0) ? data.moduleLifetime1500 : 0;
+          pulsesPerLiter19L = (data.pulsesPerLiter19L > 0) ? data.pulsesPerLiter19L : 450;
+          pulsesPerLiterWash = (data.pulsesPerLiterWash > 0) ? data.pulsesPerLiterWash : 450;
+          pulsesPerLiterBypass = (data.pulsesPerLiterBypass >= 0) ? data.pulsesPerLiterBypass : 0;
 
-        lifetime19LPulses = (data.lifetime19LPulses >= 0) ? data.lifetime19LPulses : 0;
-        pending19LPulses = (data.pending19LPulses >= 0) ? data.pending19LPulses : 0;
+          lifetime19LPulses = (data.lifetime19LPulses >= 0) ? data.lifetime19LPulses : 0;
+          pending19LPulses = (data.pending19LPulses >= 0) ? data.pending19LPulses : 0;
+          lastSavedLifetime19LPulses = lifetime19LPulses;
+          lifetime19LCount = (data.lifetime19LCount >= 0) ? data.lifetime19LCount : 0;
+          pending19LCount  = (data.pending19LCount >= 0) ? data.pending19LCount : 0;
+
+          lifetimeWashPulses = (data.lifetimeWashPulses >= 0) ? data.lifetimeWashPulses : 0;
+          pendingWashPulses = (data.pendingWashPulses >= 0) ? data.pendingWashPulses : 0;
+          sessionStartLifetimeWashPulses = lifetimeWashPulses;
+          lifetimeWashCount = (data.lifetimeWashCount >= 0) ? data.lifetimeWashCount : 0;
+          pendingWashCount  = (data.pendingWashCount >= 0) ? data.pendingWashCount : 0;
+
+          lifetimeBypassCount = (data.lifetimeBypassCount >= 0) ? data.lifetimeBypassCount : 0;
+          pendingBypassCount  = (data.pendingBypassCount >= 0) ? data.pendingBypassCount : 0;
+
+          for (int i = 0; i < 12; i++) {
+            nozzleBottles500[i] = (data.nozzleBottles500[i] >= 0) ? data.nozzleBottles500[i] : 0;
+            nozzleBottles1500[i] = (data.nozzleBottles1500[i] >= 0) ? data.nozzleBottles1500[i] : 0;
+            nozzlePulses500[i] = (data.nozzlePulses500[i] > 0) ? data.nozzlePulses500[i] : 250;
+            nozzlePulses1500[i] = (data.nozzlePulses1500[i] > 0) ? data.nozzlePulses1500[i] : 830;
+            nozzleSelectedMl[i] = (data.nozzleSelectedMl[i] == 1500) ? 1500 : 500;
+            nozzleActiveRunMl[i] = nozzleSelectedMl[i];
+            nozzleTargetPulses[i] = (nozzleSelectedMl[i] == 1500) ? nozzlePulses1500[i] : nozzlePulses500[i];
+            nozzleBypassLifePulses[i] = data.nozzleBypassLifePulses[i];
+            nozzleBypassPendPulses[i] = data.nozzleBypassPendPulses[i];
+            nzBypassSessionStartPulses[i] = nozzleBypassLifePulses[i];
+          }
+        }
+      }
+    } else {
+      // v9 سے تمام پرانا ریکارڈ (بوتلیں، 19 لیٹر، واشنگ، بائی پاس) محفوظ رکھتے ہوئے v10 میں منتقل کریں
+      struct V9Data {
+        uint32_t magic;
+        bool side1Enabled;
+        bool side2Enabled;
+        unsigned long lastAckResetBottles;
+        unsigned long lastAckReset19LWash;
+        unsigned long lastAckResetBypass;
+        long moduleLifetime500;
+        long moduleLifetime1500;
+        int pulsesPerLiter19L;
+        int pulsesPerLiterWash;
+        int pulsesPerLiterBypass;
+        float pricePerLiter19L;
+        float last19LTxLiters;
+        float last19LTxAmount;
+        char last19LTxTime[32];
+        long lifetime19LPulses;
+        long pending19LPulses;
+        long lifetimeWashPulses;
+        long pendingWashPulses;
+        long nozzleBottles500[12];
+        long nozzleBottles1500[12];
+        int nozzlePulses500[12];
+        int nozzlePulses1500[12];
+        int nozzleSelectedMl[12];
+        long nozzleBypassLifePulses[12];
+        long nozzleBypassPendPulses[12];
+      } v9;
+      size_t len = prefs.getBytesLength("sys_data");
+      if (len == sizeof(V9Data)) {
+        prefs.getBytes("sys_data", &v9, sizeof(V9Data));
+        side1Enabled = v9.side1Enabled;
+        side2Enabled = v9.side2Enabled;
+        lastAckResetBottles = v9.lastAckResetBottles;
+        lastAckReset19LWash = v9.lastAckReset19LWash;
+        lastAckResetBypass  = v9.lastAckResetBypass;
+        moduleLifetime500 = v9.moduleLifetime500;
+        moduleLifetime1500 = v9.moduleLifetime1500;
+        pulsesPerLiter19L = v9.pulsesPerLiter19L > 0 ? v9.pulsesPerLiter19L : 450;
+        pulsesPerLiterWash = v9.pulsesPerLiterWash > 0 ? v9.pulsesPerLiterWash : 450;
+        pulsesPerLiterBypass = v9.pulsesPerLiterBypass >= 0 ? v9.pulsesPerLiterBypass : 0;
+        pricePerLiter19L = v9.pricePerLiter19L >= 0 ? v9.pricePerLiter19L : 5.0;
+        last19LTxLiters = v9.last19LTxLiters;
+        last19LTxAmount = v9.last19LTxAmount;
+        if (strlen(v9.last19LTxTime) > 0) last19LTxTime = String(v9.last19LTxTime);
+        lifetime19LPulses = v9.lifetime19LPulses;
+        pending19LPulses = v9.pending19LPulses;
         lastSavedLifetime19LPulses = lifetime19LPulses;
-
-        lifetimeWashPulses = (data.lifetimeWashPulses >= 0) ? data.lifetimeWashPulses : 0;
-        pendingWashPulses = (data.pendingWashPulses >= 0) ? data.pendingWashPulses : 0;
-
+        lifetimeWashPulses = v9.lifetimeWashPulses;
+        pendingWashPulses = v9.pendingWashPulses;
+        sessionStartLifetimeWashPulses = lifetimeWashPulses;
         for (int i = 0; i < 12; i++) {
-          nozzleBottles500[i] = (data.nozzleBottles500[i] >= 0) ? data.nozzleBottles500[i] : 0;
-          nozzleBottles1500[i] = (data.nozzleBottles1500[i] >= 0) ? data.nozzleBottles1500[i] : 0;
-          nozzlePulses500[i] = (data.nozzlePulses500[i] > 0) ? data.nozzlePulses500[i] : 225;
-          nozzlePulses1500[i] = (data.nozzlePulses1500[i] > 0) ? data.nozzlePulses1500[i] : 675;
-          nozzleSelectedMl[i] = (data.nozzleSelectedMl[i] == 1500) ? 1500 : 500;
+          nozzleBottles500[i] = v9.nozzleBottles500[i];
+          nozzleBottles1500[i] = v9.nozzleBottles1500[i];
+          nozzlePulses500[i] = v9.nozzlePulses500[i] > 0 ? v9.nozzlePulses500[i] : 250;
+          nozzlePulses1500[i] = v9.nozzlePulses1500[i] > 0 ? v9.nozzlePulses1500[i] : 830;
+          nozzleSelectedMl[i] = (v9.nozzleSelectedMl[i] == 1500) ? 1500 : 500;
           nozzleActiveRunMl[i] = nozzleSelectedMl[i];
           nozzleTargetPulses[i] = (nozzleSelectedMl[i] == 1500) ? nozzlePulses1500[i] : nozzlePulses500[i];
-          nozzleBypassLifePulses[i] = (data.nozzleBypassLifePulses[i] >= 0) ? data.nozzleBypassLifePulses[i] : 0;
-          nozzleBypassPendPulses[i] = (data.nozzleBypassPendPulses[i] >= 0) ? data.nozzleBypassPendPulses[i] : 0;
-          bypassSessionStartPulses[i] = nozzleBypassLifePulses[i];
+          nozzleBypassLifePulses[i] = v9.nozzleBypassLifePulses[i];
+          nozzleBypassPendPulses[i] = v9.nozzleBypassPendPulses[i];
+          nzBypassSessionStartPulses[i] = nozzleBypassLifePulses[i];
         }
       }
     }
@@ -572,61 +844,17 @@ void loadSavedDataFromFlash() {
       } else bypassHistoryCount = 0;
     } else bypassHistoryCount = 0;
 
+    if (!isV10) {
+      lifetime19LCount = historySessionCount;
+      pending19LCount  = pendingSessionCount;
+      lifetimeBypassCount = bypassHistoryCount;
+      pendingBypassCount  = bypassHistoryCount;
+    }
+
     prefs.end();
   }
 
-  // پرانے afuma_v2 سے ڈیٹا مائیگریٹ کریں تاکہ آپ کا 774 / 73.05L / 85.43L ریکارڈ محفوظ رہے
-  if (!loadedFromV4) {
-    struct OldFlashBackupDataV2 {
-      uint32_t magic;
-      bool side1Enabled;
-      bool side2Enabled;
-      long moduleLifetime500;
-      long moduleLifetime1500;
-      int pulsesPerLiter19L;
-      int pulsesPerLiterWash;
-      long lifetime19LPulses;
-      long pending19LPulses;
-      long lifetimeWashPulses;
-      long pendingWashPulses;
-      long nozzleBottles500[12];
-      long nozzleBottles1500[12];
-      int nozzlePulses500[12];
-      int nozzlePulses1500[12];
-      int nozzleSelectedMl[12];
-    };
-
-    Preferences oldPrefs;
-    if (oldPrefs.begin("afuma_v2", false)) {
-      OldFlashBackupDataV2 oldData;
-      if (oldPrefs.getBytesLength("sys_data") == sizeof(OldFlashBackupDataV2)) {
-        oldPrefs.getBytes("sys_data", &oldData, sizeof(OldFlashBackupDataV2));
-        if (oldData.magic == 0xAF022026) {
-          side1Enabled = oldData.side1Enabled;
-          side2Enabled = oldData.side2Enabled;
-          moduleLifetime500 = oldData.moduleLifetime500;
-          moduleLifetime1500 = oldData.moduleLifetime1500;
-          pulsesPerLiter19L = oldData.pulsesPerLiter19L;
-          pulsesPerLiterWash = oldData.pulsesPerLiterWash;
-          lifetime19LPulses = oldData.lifetime19LPulses;
-          pending19LPulses = oldData.pending19LPulses;
-          lastSavedLifetime19LPulses = lifetime19LPulses;
-          lifetimeWashPulses = oldData.lifetimeWashPulses;
-          pendingWashPulses = oldData.pendingWashPulses;
-          for (int i = 0; i < 12; i++) {
-            nozzleBottles500[i] = oldData.nozzleBottles500[i];
-            nozzleBottles1500[i] = oldData.nozzleBottles1500[i];
-            nozzlePulses500[i] = oldData.nozzlePulses500[i];
-            nozzlePulses1500[i] = oldData.nozzlePulses1500[i];
-            nozzleSelectedMl[i] = oldData.nozzleSelectedMl[i];
-            nozzleActiveRunMl[i] = nozzleSelectedMl[i];
-            nozzleTargetPulses[i] = (nozzleSelectedMl[i] == 1500) ? nozzlePulses1500[i] : nozzlePulses500[i];
-          }
-        }
-      }
-      oldPrefs.clear();
-      oldPrefs.end();
-    }
+  if (!hasNew) {
     saveAllToFlashNow();
   }
 }
@@ -661,62 +889,105 @@ void processCompletedNozzles() {
   }
 }
 
-// 12 نوزلز ڈائریکٹ بائی پاس فلو سیشن مانیٹر (بغیر والو پانی نکلنے پر)
-void monitorNozzleBypassFlows() {
+// واشنگ کا والو کھل کر بند ہونے کی گنتی (1 سیکنڈ میں رکنے پر نمبر 1، 2، 3...)
+void monitorWashSession() {
   unsigned long now = millis();
-  bool anyBypassSaved = false;
+  long curLifeWashP = 0;
+  unsigned long lastWashMs = 0;
+
+  portENTER_CRITICAL(&counterMux);
+  curLifeWashP = lifetimeWashPulses;
+  lastWashMs = lastWashPulseMillis;
+  portEXIT_CRITICAL(&counterMux);
+
+  if (!washSessionActive && lastWashMs > 0 && (now - lastWashMs) < 1000UL && curLifeWashP > sessionStartLifetimeWashPulses) {
+    washSessionActive = true;
+  }
+
+  if (washSessionActive && (now - lastWashMs) >= WASH_SESSION_STOP_MS) {
+    washSessionActive = false;
+    long deltaP = curLifeWashP - sessionStartLifetimeWashPulses;
+    sessionStartLifetimeWashPulses = curLifeWashP;
+
+    // کم از کم 15 پلسز آئیں تو 1 مکمل واشنگ سائیکل (والو کھل کر بند ہونا) گنیں
+    if (deltaP >= 15) {
+      lifetimeWashCount++;
+      pendingWashCount++;
+    }
+    saveAllToFlashNow();
+  } else if (washFlashDirty && (now - lastWashMs) >= 3000UL) {
+    saveAllToFlashNow();
+  }
+}
+
+// بائی پاس ایونٹس اور والو کھل کر بند ہونے کی گنتی + ہسٹری
+void monitorBypassSessions() {
+  unsigned long now = millis();
+  bool needSave = false;
 
   for (int i = 0; i < 12; i++) {
     long curLifeP = 0;
-    unsigned long lastMs = 0;
+    unsigned long lastPms = 0;
+    bool isAct = false;
+
     portENTER_CRITICAL(&counterMux);
     curLifeP = nozzleBypassLifePulses[i];
-    lastMs = lastBypassPulseMillis[i];
+    lastPms = bypassLastPulseMs[i];
+    isAct = bypassVerifiedActive[i];
     portEXIT_CRITICAL(&counterMux);
 
-    if (!bypassSessionActive[i] && lastMs > 0 && (now - lastMs) < 1000UL && curLifeP > bypassSessionStartPulses[i]) {
-      bypassSessionActive[i] = true;
-      bypassSessionStartMs[i] = lastMs;
-      bypassSessionStartDt[i] = getPKDateTimeString();
+    if (!nzBypassSessionOpen[i] && isAct && curLifeP > nzBypassSessionStartPulses[i]) {
+      nzBypassSessionOpen[i] = true;
+      nzBypassSessionStartMs[i] = lastPms;
+      nzBypassSessionStartDt[i] = getPKDateTimeString();
     }
 
-    if (bypassSessionActive[i] && (now - lastMs) >= BYPASS_STOP_MS) {
-      bypassSessionActive[i] = false;
-      long deltaP = curLifeP - bypassSessionStartPulses[i];
-      bypassSessionStartPulses[i] = curLifeP;
+    if (nzBypassSessionOpen[i] && (now - lastPms) >= BYPASS_SESSION_STOP_MS) {
+      nzBypassSessionOpen[i] = false;
+      long deltaP = curLifeP - nzBypassSessionStartPulses[i];
+      nzBypassSessionStartPulses[i] = curLifeP;
 
-      if (deltaP > 2) {
-        int pplNozzle = (nozzlePulses500[i] > 0) ? (nozzlePulses500[i] * 2) : 450;
-        float liters = (float)((double)deltaP / (double)pplNozzle);
-        unsigned long durSec = (lastMs >= bypassSessionStartMs[i]) ? ((lastMs - bypassSessionStartMs[i]) / 1000UL) : 1;
+      if (deltaP > 0) {
+        unsigned long durMs = (lastPms >= nzBypassSessionStartMs[i]) ? (lastPms - nzBypassSessionStartMs[i]) : 1000UL;
+        if (durMs < 500UL) durMs = 500UL;
+        unsigned long durSec = durMs / 1000UL;
         if (durSec == 0) durSec = 1;
 
-        BypassEvent ev;
-        ev.nozzleNum = i + 1;
-        ev.liters = liters;
-        ev.dateTime = (bypassSessionStartDt[i].length() > 5) ? bypassSessionStartDt[i] : getPKDateTimeString();
-        ev.duration = formatDurationSec(durSec);
-        ev.epoch = getEpochSeconds();
+        double pulsesPerSec = ((double)deltaP * 1000.0) / (double)durMs;
+        double pplNz = getNozzleBypassPPL(i);
+        float liters = (float)((double)deltaP / pplNz);
 
-        if (bypassHistoryCount < MAX_BYPASS_EVENTS) {
-          bypassHistory[bypassHistoryCount++] = ev;
-        } else {
-          for (int k = 1; k < MAX_BYPASS_EVENTS; k++) bypassHistory[k - 1] = bypassHistory[k];
-          bypassHistory[MAX_BYPASS_EVENTS - 1] = ev;
-        }
+        if (liters >= 0.08 && pulsesPerSec >= 4.0) {
+          lifetimeBypassCount++;
+          pendingBypassCount++;
 
-        if (pendingBypassEventCount < MAX_BYPASS_EVENTS) {
-          pendingBypassEvents[pendingBypassEventCount++] = ev;
-        } else {
-          for (int k = 1; k < MAX_BYPASS_EVENTS; k++) pendingBypassEvents[k - 1] = pendingBypassEvents[k];
-          pendingBypassEvents[MAX_BYPASS_EVENTS - 1] = ev;
+          BypassEvent ev;
+          ev.nozzleNum = i + 1;
+          ev.liters = liters;
+          ev.dateTime = (nzBypassSessionStartDt[i].length() > 5) ? nzBypassSessionStartDt[i] : getPKDateTimeString();
+          ev.duration = formatDurationSec(durSec);
+          ev.epoch = getEpochSeconds();
+
+          int limitH = (bypassHistoryCount < MAX_BYPASS_EVENTS) ? bypassHistoryCount : (MAX_BYPASS_EVENTS - 1);
+          for (int k = limitH; k > 0; k--) {
+            bypassHistory[k] = bypassHistory[k - 1];
+          }
+          bypassHistory[0] = ev;
+          if (bypassHistoryCount < MAX_BYPASS_EVENTS) bypassHistoryCount++;
+
+          if (pendingBypassEventCount < MAX_BYPASS_EVENTS) {
+            pendingBypassEvents[pendingBypassEventCount++] = ev;
+          } else {
+            for (int k = 1; k < MAX_BYPASS_EVENTS; k++) pendingBypassEvents[k - 1] = pendingBypassEvents[k];
+            pendingBypassEvents[MAX_BYPASS_EVENTS - 1] = ev;
+          }
+          needSave = true;
         }
-        anyBypassSaved = true;
       }
     }
   }
 
-  if (anyBypassSaved) {
+  if (needSave) {
     saveAllToFlashNow();
   }
 }
@@ -762,6 +1033,9 @@ void record19LValveSession(float sessionLiters, float totalAfterLiters, unsigned
     return;
   }
 
+  lifetime19LCount++;
+  pending19LCount++;
+
   float calcAmount = sessionLiters * pricePerLiter19L;
   String dtStr = (sessionStartDateTimeStr.length() > 5) ? sessionStartDateTimeStr : getPKDateTimeString();
 
@@ -784,12 +1058,12 @@ void record19LValveSession(float sessionLiters, float totalAfterLiters, unsigned
     pendingSessions[MAX_PENDING_SESSIONS - 1] = s;
   }
 
-  if (historySessionCount < MAX_HISTORY_SESSIONS) {
-    historySessions[historySessionCount++] = s;
-  } else {
-    for (int i = 1; i < MAX_HISTORY_SESSIONS; i++) historySessions[i - 1] = historySessions[i];
-    historySessions[MAX_HISTORY_SESSIONS - 1] = s;
+  int limitS = (historySessionCount < MAX_HISTORY_SESSIONS) ? historySessionCount : (MAX_HISTORY_SESSIONS - 1);
+  for (int i = limitS; i > 0; i--) {
+    historySessions[i] = historySessions[i - 1];
   }
+  historySessions[0] = s;
+  if (historySessionCount < MAX_HISTORY_SESSIONS) historySessionCount++;
 
   saveAllToFlashNow();
 }
@@ -826,7 +1100,6 @@ void monitor19LValveSession() {
   }
 }
 
-// ایڈمن پینل سے سیٹنگز، لاکس اور ریموٹ ری سیٹ کمانڈز ڈاؤن لوڈ کرنا
 void downloadSettingsFromAdmin() {
   if (WiFi.status() != WL_CONNECTED) return;
 
@@ -835,7 +1108,6 @@ void downloadSettingsFromAdmin() {
   client.setTimeout(5000);
   bool needSave = false;
 
-  // 1. 19L و واشنگ کیلیبریشن اور فی لیٹر ریٹ
   String calUrl = DB_URL + "/afuma_water/settings/flow_calibration.json?auth=" + FIREBASE_AUTH;
   HTTPClient http;
   http.setReuse(false);
@@ -845,30 +1117,43 @@ void downloadSettingsFromAdmin() {
     if (code == 200) {
       String body = http.getString();
       if (body != "null" && body.length() > 2) {
-        JsonDocument doc;
-        if (deserializeJson(doc, body) == DeserializationError::Ok) {
-          int new19 = doc["pulsesPerLiter19L"] | pulsesPerLiter19L;
-          int newWash = doc["pulsesPerLiterWash"] | pulsesPerLiterWash;
-          float newRate = doc["pricePerLiter19L"] | pricePerLiter19L;
+        int new19 = (int)getJsonLong(body, "pulsesPerLiter19L", pulsesPerLiter19L);
+        int newWash = (int)getJsonLong(body, "pulsesPerLiterWash", pulsesPerLiterWash);
+        int newByp = (int)getJsonLong(body, "pulsesPerLiterBypass", pulsesPerLiterBypass);
+        float newRate19 = (float)getJsonDouble(body, "pricePerLiter19L", pricePerLiter19L);
+        float newRateWash = (float)getJsonDouble(body, "pricePerLiterWash", pricePerLiterWash);
+        float newRateByp = (float)getJsonDouble(body, "pricePerLiterBypass", pricePerLiterBypass);
 
-          if (new19 > 0 && newWash > 0 && (new19 != pulsesPerLiter19L || newWash != pulsesPerLiterWash)) {
-            portENTER_CRITICAL(&counterMux);
-            pulsesPerLiter19L = new19;
-            pulsesPerLiterWash = newWash;
-            portEXIT_CRITICAL(&counterMux);
-            needSave = true;
-          }
-          if (newRate >= 0 && fabs(newRate - pricePerLiter19L) > 0.001) {
-            pricePerLiter19L = newRate;
-            needSave = true;
-          }
+        if (new19 > 0 && newWash > 0 && (new19 != pulsesPerLiter19L || newWash != pulsesPerLiterWash)) {
+          portENTER_CRITICAL(&counterMux);
+          pulsesPerLiter19L = new19;
+          pulsesPerLiterWash = newWash;
+          portEXIT_CRITICAL(&counterMux);
+          needSave = true;
+        }
+        if (newByp >= 0 && newByp != pulsesPerLiterBypass) {
+          portENTER_CRITICAL(&counterMux);
+          pulsesPerLiterBypass = newByp;
+          portEXIT_CRITICAL(&counterMux);
+          needSave = true;
+        }
+        if (newRate19 >= 0 && fabs(newRate19 - pricePerLiter19L) > 0.001) {
+          pricePerLiter19L = newRate19;
+          needSave = true;
+        }
+        if (newRateWash >= 0 && fabs(newRateWash - pricePerLiterWash) > 0.001) {
+          pricePerLiterWash = newRateWash;
+          needSave = true;
+        }
+        if (newRateByp >= 0 && fabs(newRateByp - pricePerLiterBypass) > 0.001) {
+          pricePerLiterBypass = newRateByp;
+          needSave = true;
         }
       }
     }
     http.end();
   }
 
-  // 2. سائیڈ 1 اور سائیڈ 2 لاک اسٹیٹس
   String lockUrl = DB_URL + "/afuma_water/settings/nozzle_side_locks.json?auth=" + FIREBASE_AUTH;
   HTTPClient lockHttp;
   lockHttp.setReuse(false);
@@ -878,23 +1163,19 @@ void downloadSettingsFromAdmin() {
     if (code == 200) {
       String body = lockHttp.getString();
       if (body != "null" && body.length() > 2) {
-        JsonDocument doc;
-        if (deserializeJson(doc, body) == DeserializationError::Ok) {
-          bool newS1 = doc["side1_enabled"].is<bool>() ? doc["side1_enabled"].as<bool>() : side1Enabled;
-          bool newS2 = doc["side2_enabled"].is<bool>() ? doc["side2_enabled"].as<bool>() : side2Enabled;
-          if (newS1 != side1Enabled || newS2 != side2Enabled) {
-            side1Enabled = newS1;
-            side2Enabled = newS2;
-            enforceAdminSideLocks();
-            needSave = true;
-          }
+        bool newS1 = getJsonBool(body, "side1_enabled", side1Enabled);
+        bool newS2 = getJsonBool(body, "side2_enabled", side2Enabled);
+        if (newS1 != side1Enabled || newS2 != side2Enabled) {
+          side1Enabled = newS1;
+          side2Enabled = newS2;
+          enforceAdminSideLocks();
+          needSave = true;
         }
       }
     }
     lockHttp.end();
   }
 
-  // 3. ایڈمن ریموٹ ری سیٹ کمانڈز (بوتلوں، 19L/واشنگ، یا بائی پاس کا لائف ٹائم و ہسٹری زیرو کرنا)
   String cmdUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/remote_commands.json?auth=" + FIREBASE_AUTH;
   HTTPClient cmdHttp;
   cmdHttp.setReuse(false);
@@ -904,44 +1185,48 @@ void downloadSettingsFromAdmin() {
     if (code == 200) {
       String body = cmdHttp.getString();
       if (body != "null" && body.length() > 2) {
-        JsonDocument doc;
-        if (deserializeJson(doc, body) == DeserializationError::Ok) {
-          unsigned long cmdBot = doc["reset_bottles_ts"] | 0UL;
-          unsigned long cmd19W = doc["reset_19l_wash_ts"] | 0UL;
-          unsigned long cmdByp = doc["reset_bypass_ts"] | 0UL;
+        unsigned long cmdBot = getJsonULong(body, "reset_bottles_ts", 0UL);
+        unsigned long cmd19W = getJsonULong(body, "reset_19l_wash_ts", 0UL);
+        unsigned long cmdByp = getJsonULong(body, "reset_bypass_ts", 0UL);
 
-          if (cmdBot > 0 && cmdBot != lastAckResetBottles) {
-            lastAckResetBottles = cmdBot;
-            portENTER_CRITICAL(&counterMux);
-            moduleLifetime500 = 0;
-            moduleLifetime1500 = 0;
-            portEXIT_CRITICAL(&counterMux);
-            needSave = true;
+        if (cmdBot > 0 && cmdBot != lastAckResetBottles) {
+          lastAckResetBottles = cmdBot;
+          portENTER_CRITICAL(&counterMux);
+          moduleLifetime500 = 0;
+          moduleLifetime1500 = 0;
+          portEXIT_CRITICAL(&counterMux);
+          needSave = true;
+        }
+        if (cmd19W > 0 && cmd19W != lastAckReset19LWash) {
+          lastAckReset19LWash = cmd19W;
+          portENTER_CRITICAL(&counterMux);
+          lifetime19LPulses = 0;
+          lifetimeWashPulses = 0;
+          portEXIT_CRITICAL(&counterMux);
+          lastSavedLifetime19LPulses = 0;
+          sessionStartLifetimeWashPulses = 0;
+          lifetime19LCount = 0;
+          lifetimeWashCount = 0;
+          historySessionCount = 0;
+          last19LTxLiters = 0.0;
+          last19LTxAmount = 0.0;
+          last19LTxTime = "ایڈمن سے ری سیٹ کر دیا گیا";
+          needSave = true;
+        }
+        if (cmdByp > 0 && cmdByp != lastAckResetBypass) {
+          lastAckResetBypass = cmdByp;
+          portENTER_CRITICAL(&counterMux);
+          for (int i = 0; i < 12; i++) {
+            nozzleBypassLifePulses[i] = 0;
+            nozzleBypassPendPulses[i] = 0;
+            nzBypassSessionStartPulses[i] = 0;
           }
-          if (cmd19W > 0 && cmd19W != lastAckReset19LWash) {
-            lastAckReset19LWash = cmd19W;
-            portENTER_CRITICAL(&counterMux);
-            lifetime19LPulses = 0;
-            lifetimeWashPulses = 0;
-            portEXIT_CRITICAL(&counterMux);
-            lastSavedLifetime19LPulses = 0;
-            historySessionCount = 0;
-            last19LTxLiters = 0.0;
-            last19LTxAmount = 0.0;
-            last19LTxTime = "ایڈمن سے ری سیٹ کر دیا گیا";
-            needSave = true;
-          }
-          if (cmdByp > 0 && cmdByp != lastAckResetBypass) {
-            lastAckResetBypass = cmdByp;
-            portENTER_CRITICAL(&counterMux);
-            for (int i = 0; i < 12; i++) {
-              nozzleBypassLifePulses[i] = 0;
-              bypassSessionStartPulses[i] = 0;
-            }
-            portEXIT_CRITICAL(&counterMux);
-            bypassHistoryCount = 0;
-            needSave = true;
-          }
+          portEXIT_CRITICAL(&counterMux);
+          lifetimeBypassCount = 0;
+          pendingBypassCount = 0;
+          bypassHistoryCount = 0;
+          pendingBypassEventCount = 0;
+          needSave = true;
         }
       }
     }
@@ -953,7 +1238,6 @@ void downloadSettingsFromAdmin() {
   }
 }
 
-// ہر 6 گھنٹے بعد یا مینوئل بٹن دبانے پر فائر بیس میں ٹرانسفر + مکمل بیچ پٹی بنانا
 bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   if (WiFi.status() != WL_CONNECTED) {
     lastTransferStatus = "وائی فائی آف لائن (ماڈول میموری میں محفوظ)";
@@ -969,12 +1253,16 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   long batchBypassPulses[12] = {0};
   double batchBypassLitersTotal = 0.0;
   double lifeBypassLitersTotal = 0.0;
-  String bypassBreakdownStr = "";
+  String bypassDetailStr = "";
 
   long snapLife500 = 0, snapLife1500 = 0;
   long snapLife19P = 0, snapLifeWashP = 0;
   int ppl19 = 450;
   int pplWash = 450;
+
+  long batch19Cnt = pending19LCount;
+  long batchWashCnt = pendingWashCount;
+  long batchBypCnt = pendingBypassCount;
 
   portENTER_CRITICAL(&counterMux);
   for (int i = 0; i < 12; i++) {
@@ -984,15 +1272,14 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
     total1500 += batch1500[i];
 
     batchBypassPulses[i] = nozzleBypassPendPulses[i];
-    int pplNz = (nozzlePulses500[i] > 0) ? (nozzlePulses500[i] * 2) : 450;
-    double nzBatchL = (double)batchBypassPulses[i] / (double)pplNz;
-    double nzLifeL  = (double)nozzleBypassLifePulses[i] / (double)pplNz;
-    batchBypassLitersTotal += nzBatchL;
-    lifeBypassLitersTotal  += nzLifeL;
+    double pplNz = getNozzleBypassPPL(i);
+    double nzBypL = (double)batchBypassPulses[i] / pplNz;
+    batchBypassLitersTotal += nzBypL;
+    lifeBypassLitersTotal  += (double)nozzleBypassLifePulses[i] / pplNz;
 
-    if (nzBatchL >= 0.01) {
-      if (bypassBreakdownStr.length() > 0) bypassBreakdownStr += ", ";
-      bypassBreakdownStr += "N" + String(i + 1) + ":" + String(nzBatchL, 2) + "L";
+    if (nzBypL >= 0.01) {
+      if (bypassDetailStr.length() > 0) bypassDetailStr += ", ";
+      bypassDetailStr += "Nz" + String(i + 1) + ":" + String(nzBypL, 2) + "L";
     }
   }
   batch19LPulses = pending19LPulses;
@@ -1005,6 +1292,8 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   pplWash = (pulsesPerLiterWash > 0) ? pulsesPerLiterWash : 450;
   portEXIT_CRITICAL(&counterMux);
 
+  if (bypassDetailStr.length() == 0) bypassDetailStr = "0";
+
   double batch19LLiters = (double)batch19LPulses / (double)ppl19;
   double batch19LAmt    = batch19LLiters * (double)pricePerLiter19L;
   double batchWashLiters = (double)batchWashPulses / (double)pplWash;
@@ -1012,8 +1301,7 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   double life19LLiters   = (double)snapLife19P / (double)ppl19;
   double lifeWashLiters  = (double)snapLifeWashP / (double)pplWash;
 
-  // اگر آٹو 6 گھنٹے ہو اور بالکل زیرو ڈیٹا ہو تو خالی پٹی نہ بنائیں، لیکن مینوئل دبانے پر ہمیشہ پٹی بنائیں
-  bool hasAnyPending = (total500 > 0 || total1500 > 0 || batch19LPulses > 0 || batchWashPulses > 0 || batchBypassLitersTotal >= 0.01 || pendingSessionCount > 0 || pendingBypassEventCount > 0);
+  bool hasAnyPending = (total500 > 0 || total1500 > 0 || batch19LPulses > 0 || batchWashPulses > 0 || batchBypassLitersTotal >= 0.01 || batchWashCnt > 0 || pendingSessionCount > 0 || pendingBypassEventCount > 0);
   if (!isManualTrigger && !hasAnyPending) {
     saveAllToFlashNow();
     lastTransferStatus = "کوئی نیا پینڈنگ ریکارڈ نہیں (0)";
@@ -1024,12 +1312,14 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   client.setInsecure();
   client.setTimeout(6000);
 
-  // 1. مجموعی کھاتے اپڈیٹ کریں
   long existing500 = 0;
   long existing1500 = 0;
   double existing19L = 0.0;
   double existingWash = 0.0;
   double existingBypass = 0.0;
+  long existing19Cnt = 0;
+  long existingWashCnt = 0;
+  long existingBypCnt = 0;
   String basePath = DB_URL + "/afuma_water/" + MACHINE_ID + "/bottles_48h_log.json?auth=" + FIREBASE_AUTH;
 
   HTTPClient getHttp;
@@ -1049,14 +1339,14 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   getHttp.end();
 
   if (body != "null" && body.length() > 0) {
-    JsonDocument doc;
-    if (deserializeJson(doc, body) == DeserializationError::Ok) {
-      if (doc["total_500ml"].is<long>()) existing500 = doc["total_500ml"].as<long>();
-      if (doc["total_1500ml"].is<long>()) existing1500 = doc["total_1500ml"].as<long>();
-      if (doc["total_19l_liters"].is<double>() || doc["total_19l_liters"].is<long>()) existing19L = doc["total_19l_liters"].as<double>();
-      if (doc["total_wash_liters"].is<double>() || doc["total_wash_liters"].is<long>()) existingWash = doc["total_wash_liters"].as<double>();
-      if (doc["total_bypass_liters"].is<double>() || doc["total_bypass_liters"].is<long>()) existingBypass = doc["total_bypass_liters"].as<double>();
-    }
+    existing500 = getJsonLong(body, "total_500ml", 0L);
+    existing1500 = getJsonLong(body, "total_1500ml", 0L);
+    existing19L = getJsonDouble(body, "total_19l_liters", 0.0);
+    existingWash = getJsonDouble(body, "total_wash_liters", 0.0);
+    existingBypass = getJsonDouble(body, "total_bypass_liters", 0.0);
+    existing19Cnt = getJsonLong(body, "total_19l_count", 0L);
+    existingWashCnt = getJsonLong(body, "total_wash_count", 0L);
+    existingBypCnt = getJsonLong(body, "total_bypass_count", 0L);
   }
 
   long updated500 = existing500 + total500;
@@ -1064,6 +1354,9 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   double updated19L = existing19L + batch19LLiters;
   double updatedWash = existingWash + batchWashLiters;
   double updatedBypass = existingBypass + batchBypassLitersTotal;
+  long updated19Cnt = existing19Cnt + batch19Cnt;
+  long updatedWashCnt = existingWashCnt + batchWashCnt;
+  long updatedBypCnt = existingBypCnt + batchBypCnt;
 
   HTTPClient patchHttp;
   patchHttp.setReuse(false);
@@ -1078,6 +1371,9 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
                    ",\"total_19l_liters\":" + String(updated19L, 2) +
                    ",\"total_wash_liters\":" + String(updatedWash, 2) +
                    ",\"total_bypass_liters\":" + String(updatedBypass, 2) +
+                   ",\"total_19l_count\":" + String(updated19Cnt) +
+                   ",\"total_wash_count\":" + String(updatedWashCnt) +
+                   ",\"total_bypass_count\":" + String(updatedBypCnt) +
                    ",\"life_bypass_liters\":" + String(lifeBypassLitersTotal, 2) + "}";
   int patchCode = patchHttp.PATCH(payload);
   patchHttp.end();
@@ -1087,7 +1383,6 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
     return false;
   }
 
-  // 2. ہر 6 گھنٹے / سنک کی ایک مکمل الگ پٹی (sync_batches) فائر بیس میں پوسٹ کریں
   String batchUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/sync_batches.json?auth=" + FIREBASE_AUTH;
   HTTPClient batchPost;
   batchPost.setReuse(false);
@@ -1104,10 +1399,13 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
     bJson += "\"batch_500ml\":" + String(total500) + ",";
     bJson += "\"batch_1500ml\":" + String(total1500) + ",";
     bJson += "\"batch_19l_liters\":" + String(batch19LLiters, 2) + ",";
+    bJson += "\"batch_19l_count\":" + String(batch19Cnt) + ",";
     bJson += "\"batch_19l_amount\":" + String(batch19LAmt, 2) + ",";
     bJson += "\"batch_wash_liters\":" + String(batchWashLiters, 2) + ",";
+    bJson += "\"batch_wash_count\":" + String(batchWashCnt) + ",";
     bJson += "\"batch_bypass_liters\":" + String(batchBypassLitersTotal, 2) + ",";
-    bJson += "\"bypass_detail\":\"" + (bypassBreakdownStr.length() > 0 ? bypassBreakdownStr : "0") + "\",";
+    bJson += "\"batch_bypass_count\":" + String(batchBypCnt) + ",";
+    bJson += "\"bypass_detail\":\"" + bypassDetailStr + "\",";
     bJson += "\"life_500ml\":" + String(snapLife500) + ",";
     bJson += "\"life_1500ml\":" + String(snapLife1500) + ",";
     bJson += "\"life_19l_liters\":" + String(life19LLiters, 2) + ",";
@@ -1119,7 +1417,6 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
     batchPost.end();
   }
 
-  // پینڈنگ کاؤنٹرز زیرو کریں (لائف ٹائم محفوظ رہے گا)
   portENTER_CRITICAL(&counterMux);
   for (int i = 0; i < 12; i++) {
     nozzleBottles500[i] -= batch500[i];
@@ -1138,7 +1435,15 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
   if (pendingWashPulses < 0) pendingWashPulses = 0;
   portEXIT_CRITICAL(&counterMux);
 
-  // 3. 19 لیٹر سیشن پٹیاں بھیجیں
+  pending19LCount -= batch19Cnt;
+  if (pending19LCount < 0) pending19LCount = 0;
+
+  pendingWashCount -= batchWashCnt;
+  if (pendingWashCount < 0) pendingWashCount = 0;
+
+  pendingBypassCount -= batchBypCnt;
+  if (pendingBypassCount < 0) pendingBypassCount = 0;
+
   if (pendingSessionCount > 0) {
     String sessUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/flow19L_sessions.json?auth=" + FIREBASE_AUTH;
     int uploaded = 0;
@@ -1173,28 +1478,27 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
     }
   }
 
-  // 4. بائی پاس / بغیر والو واقعات کی پٹیاں بھیجیں
   if (pendingBypassEventCount > 0) {
     String bypUrl = DB_URL + "/afuma_water/" + MACHINE_ID + "/bypass_events.json?auth=" + FIREBASE_AUTH;
     int uploadedB = 0;
     for (int i = 0; i < pendingBypassEventCount; i++) {
-      HTTPClient postB;
-      postB.setReuse(false);
-      postB.setTimeout(5000);
-      if (postB.begin(client, bypUrl)) {
-        postB.addHeader("Content-Type", "application/json");
+      HTTPClient postByp;
+      postByp.setReuse(false);
+      postByp.setTimeout(5000);
+      if (postByp.begin(client, bypUrl)) {
+        postByp.addHeader("Content-Type", "application/json");
         unsigned long tsMs = pendingBypassEvents[i].epoch > 100000 ? (pendingBypassEvents[i].epoch * 1000UL) : millis();
 
-        String bEvJson = "{";
-        bEvJson += "\"nozzle\":" + String(pendingBypassEvents[i].nozzleNum) + ",";
-        bEvJson += "\"liters\":" + String(pendingBypassEvents[i].liters, 2) + ",";
-        bEvJson += "\"dateTime\":\"" + pendingBypassEvents[i].dateTime + "\",";
-        bEvJson += "\"duration\":\"" + pendingBypassEvents[i].duration + "\",";
-        bEvJson += "\"timestamp\":" + String(tsMs);
-        bEvJson += "}";
+        String bJson = "{";
+        bJson += "\"nozzle\":" + String(pendingBypassEvents[i].nozzleNum) + ",";
+        bJson += "\"liters\":" + String(pendingBypassEvents[i].liters, 2) + ",";
+        bJson += "\"dateTime\":\"" + pendingBypassEvents[i].dateTime + "\",";
+        bJson += "\"duration\":\"" + pendingBypassEvents[i].duration + "\",";
+        bJson += "\"timestamp\":" + String(tsMs);
+        bJson += "}";
 
-        int code = postB.POST(bEvJson);
-        postB.end();
+        int code = postByp.POST(bJson);
+        postByp.end();
         if (code == 200) uploadedB++;
         else break;
       }
@@ -1207,8 +1511,7 @@ bool transfer48hBottlesToFirebase(bool isManualTrigger) {
 
   saveAllToFlashNow();
   lastTransferStatus = "✅ منتقل (500:+" + String(total500) + ", 1500:+" + String(total1500) +
-                       ", 19L:+" + String(batch19LLiters, 2) + "L, Wash:+" + String(batchWashLiters, 2) +
-                       "L, Bypass:+" + String(batchBypassLitersTotal, 2) + "L)";
+                       ", 19L:+" + String(batch19LLiters, 2) + "L, Wash:#" + String(batchWashCnt) + ")";
   return true;
 }
 
@@ -1224,7 +1527,6 @@ String buildOfflineAppHtml() {
   * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, sans-serif; }
   body { background: #f1f5f9; color: #0f172a; margin: 0; padding: 10px; }
 
-  /* کلک ایبل سیکشن پٹیاں (Accordion Bars) */
   .acc-bar {
     width: 100%;
     border: none;
@@ -1268,20 +1570,13 @@ String buildOfflineAppHtml() {
   .top-counters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
   .cnt-box { background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 10px; text-align: center; }
   .cnt-box.life-box { background: linear-gradient(135deg, #f0fdf4 0%, #dcfce7 100%); border-color: #22c55e; }
-  .cnt-box.red-life-box { background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%); border-color: #ef4444; }
-  .cnt-box.red-pend-box { background: #fff7ed; border-color: #fb923c; }
 
   .cnt-label { font-size: 12px; font-weight: 800; color: #0369a1; margin-bottom: 3px; }
   .life-box .cnt-label { color: #15803d; }
-  .red-life-box .cnt-label { color: #991b1b; }
-  .red-pend-box .cnt-label { color: #c2410c; }
 
   .cnt-num { font-size: 24px; font-weight: 900; color: #0f172a; direction: ltr; }
   .life-box .cnt-num { color: #166534; }
-  .red-life-box .cnt-num { color: #b91c1c; }
-  .red-pend-box .cnt-num { color: #9a3412; }
 
-  /* 19 لیٹر آخری ٹرانزیکشن کارڈ */
   .last-tx-card { background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%); color: #ffffff; border-radius: 15px; padding: 13px; margin-bottom: 10px; }
   .last-tx-badge { display: inline-block; background: rgba(56,189,248,0.2); border: 1px solid #38bdf8; color: #7dd3fc; font-size: 11px; font-weight: 800; padding: 2px 9px; border-radius: 12px; margin-bottom: 7px; }
   .last-tx-main { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
@@ -1292,19 +1587,36 @@ String buildOfflineAppHtml() {
   .water-mini-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
   .w-mini-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 9px; text-align: center; }
   .w-mini-lbl { font-size: 11px; font-weight: 800; color: #475569; }
-  .w-mini-val { font-size: 18px; font-weight: 900; color: #0f172a; margin-top: 2px; direction: ltr; }
-  .w-mini-sub { font-size: 10px; font-weight: 700; color: #64748b; margin-top: 2px; }
+  .w-mini-val { font-size: 17px; font-weight: 900; color: #0f172a; margin-top: 3px; display: flex; justify-content: center; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .w-mini-sub { font-size: 10px; font-weight: 700; color: #64748b; margin-top: 3px; }
 
-  /* ہسٹری لسٹ بٹن اور دراز */
+  .cycle-pill {
+    display: inline-block;
+    background: #0f172a;
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 900;
+    padding: 2px 8px;
+    border-radius: 8px;
+  }
+  .cycle-pill.blue { background: #0369a1; }
+  .cycle-pill.amber { background: #b45309; }
+  .cycle-pill.red { background: #b91c1c; }
+
+  .bypass-note { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 10px; padding: 8px 10px; font-size: 11.5px; font-weight: 800; margin-bottom: 9px; line-height: 1.5; }
+  .byp-box-life { background: #fef2f2; border: 1.5px solid #fca5a5; border-radius: 12px; padding: 10px; text-align: center; }
+  .byp-box-pend { background: #fffbeb; border: 1.5px solid #fcd34d; border-radius: 12px; padding: 10px; text-align: center; }
+
   .hist-toggle-btn { width: 100%; background: #eff6ff; border: 1.5px solid #93c5fd; color: #1d4ed8; border-radius: 11px; padding: 9px 12px; font-size: 12.5px; font-weight: 900; cursor: pointer; display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-  .hist-toggle-btn.red-hist-btn { background: #fef2f2; border-color: #fca5a5; color: #b91c1c; margin-bottom: 0; }
+  .hist-toggle-btn.red-btn { background: #fef2f2; border-color: #fca5a5; color: #b91c1c; margin-bottom: 0; }
   .hist-drawer { display: none; margin-top: 6px; margin-bottom: 10px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 11px; max-height: 240px; overflow-y: auto; padding: 6px; }
   .hist-drawer.open { display: block; }
   .hist-item { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 9px; padding: 8px 10px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
   .hist-item:last-child { margin-bottom: 0; }
-  .hist-liters { font-size: 14.5px; font-weight: 900; color: #0369a1; direction: ltr; display: inline-block; }
+  .hist-liters { font-size: 14.5px; font-weight: 900; color: #0369a1; display: inline-block; }
   .hist-dt { font-size: 10.5px; font-weight: 700; color: #64748b; margin-top: 2px; }
   .hist-amt { font-size: 14px; font-weight: 900; color: #15803d; background: #dcfce7; padding: 4px 8px; border-radius: 8px; direction: ltr; }
+  .hist-amt.red-tag { color: #b91c1c; background: #fee2e2; }
   .hist-empty { text-align: center; padding: 12px; font-size: 11.5px; font-weight: 700; color: #64748b; }
 
   .pin-tag { display: inline-block; background: #1e293b; color: #ffffff; font-size: 10.5px; font-weight: 800; padding: 2px 7px; border-radius: 6px; direction: ltr; }
@@ -1344,14 +1656,13 @@ String buildOfflineAppHtml() {
 
   .save-btn { width: 100%; padding: 10px; border: none; border-radius: 8px; background: #16a34a; color: #ffffff; font-weight: 800; font-size: 14px; cursor: pointer; margin-top: 4px; }
   .stats { margin-top: 8px; font-size: 12px; font-weight: 700; color: #475569; display: flex; justify-content: space-between; }
-  .byp-nz-tag { margin-top: 5px; font-size: 11px; font-weight: 800; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 6px; padding: 3px 7px; text-align: center; }
 </style>
 </head>
 <body>
 
   <div class="lock-banner" id="adminLockAlert" style="display:none;"></div>
 
-  <!-- پٹی 1: بوتلوں کی کاؤنٹنگ (کلک کرنے پر کھلے گی) -->
+  <!-- پٹی 1: بوتلوں کی کاؤنٹنگ -->
   <button type="button" class="acc-bar acc-green" onclick="toggleAcc('secBottles', this)">
     <span>🍾 بوتلوں کی کاؤنٹنگ (500 ml و 1500 ml)</span>
     <span class="acc-pill"><span id="pillBotSummary">0 / 0</span> <span class="arr">▼</span></span>
@@ -1382,7 +1693,7 @@ String buildOfflineAppHtml() {
     </div>
   </div>
 
-  <!-- پٹی 2: 19 لیٹر اور واشنگ سسٹم (کلک کرنے پر کھلے گی) -->
+  <!-- پٹی 2: 19 لیٹر اور واشنگ سسٹم -->
   <button type="button" class="acc-bar acc-blue" onclick="toggleAcc('sec19LWash', this)">
     <span>🚰 19 لیٹر فلنگ اور 🧼 واشنگ سسٹم</span>
     <span class="acc-pill"><span id="pill19Summary">0.00 L</span> <span class="arr">▼</span></span>
@@ -1393,7 +1704,6 @@ String buildOfflineAppHtml() {
       <span class="pin-tag" id="rate19LBadge">ریٹ: Rs. 5.00 / L</span>
     </div>
 
-    <!-- آخری ٹرانزیکشن کارڈ (اگلا پانی بھرنے تک مستقل) -->
     <div class="last-tx-card">
       <div class="last-tx-badge">📌 آخری ٹرانزیکشن (اگلی فلنگ تک مستقل)</div>
       <div class="last-tx-main">
@@ -1415,12 +1725,18 @@ String buildOfflineAppHtml() {
     <div class="water-mini-grid">
       <div class="w-mini-box" style="background:#f0fdf4; border-color:#bbf7d0;">
         <div class="w-mini-lbl" style="color:#15803d;">کل بیک اپ 19 لیٹر</div>
-        <div class="w-mini-val" style="color:#166534;" id="life19L">0.00 L</div>
+        <div class="w-mini-val" style="color:#166534;">
+          <span style="direction:ltr;" id="life19L">0.00 L</span>
+          <span class="cycle-pill blue" id="life19LCnt">گنتی: 0</span>
+        </div>
         <div class="w-mini-sub" id="life19LPulses">پلس: 0</div>
       </div>
       <div class="w-mini-box" style="background:#fff7ed; border-color:#fed7aa;">
         <div class="w-mini-lbl" style="color:#c2410c;">پینڈنگ 19 لیٹر (6h)</div>
-        <div class="w-mini-val" style="color:#9a3412;" id="pend19L">0.00 L</div>
+        <div class="w-mini-val" style="color:#9a3412;">
+          <span style="direction:ltr;" id="pend19L">0.00 L</span>
+          <span class="cycle-pill amber" id="pend19LCnt">گنتی: 0</span>
+        </div>
         <div class="w-mini-sub" id="pend19LPulses">پینڈنگ پلس: 0</div>
       </div>
     </div>
@@ -1435,48 +1751,64 @@ String buildOfflineAppHtml() {
 
     <div style="display:flex; justify-content:space-between; align-items:center; margin:8px 0 6px 0; border-top:1px dashed #cbd5e1; padding-top:8px;">
       <span class="sec-title" style="margin:0; color:#b45309;">🧼 واشنگ فلو سینسر (ضائع پانی)</span>
-      <span class="pin-tag">Sensor Pin: 46</span>
+      <div style="display:flex; gap:4px; align-items:center;">
+        <span class="pin-tag" id="rateWashBadge">ریٹ: Rs. 0.00 / L</span>
+        <span class="pin-tag">Pin: 46</span>
+      </div>
     </div>
     <div class="water-mini-grid" style="margin-bottom:0;">
       <div class="w-mini-box" style="background:#fefce8; border-color:#fde047;">
         <div class="w-mini-lbl" style="color:#a16207;">کل بیک اپ واشنگ</div>
-        <div class="w-mini-val" style="color:#854d0e;" id="lifeWash">0.00 L</div>
+        <div class="w-mini-val" style="color:#854d0e;">
+          <span style="direction:ltr;" id="lifeWash">0.00 L</span>
+          <span class="cycle-pill amber" id="lifeWashCnt">گنتی: 0</span>
+        </div>
         <div class="w-mini-sub" id="lifeWashPulses">پلس: 0</div>
       </div>
       <div class="w-mini-box" style="background:#fff7ed; border-color:#fdba74;">
         <div class="w-mini-lbl" style="color:#c2410c;">پینڈنگ واشنگ (6h)</div>
-        <div class="w-mini-val" style="color:#9a3412;" id="pendWash">0.00 L</div>
+        <div class="w-mini-val" style="color:#9a3412;">
+          <span style="direction:ltr;" id="pendWash">0.00 L</span>
+          <span class="cycle-pill" id="pendWashCnt">گنتی: 0</span>
+        </div>
         <div class="w-mini-sub" id="pendWashPulses">پینڈنگ پلس: 0</div>
       </div>
     </div>
   </div>
 
-  <!-- پٹی 3: 12 نوزلز ڈائریکٹ فلو / بغیر والو بائی پاس ریکارڈ (کلک کرنے پر کھلے گی) -->
+  <!-- پٹی 3: ڈائریکٹ فلو / بغیر والو بائی پاس پانی (12 نوزلز) -->
   <button type="button" class="acc-bar acc-red" onclick="toggleAcc('secBypass', this)">
     <span>🚨 ڈائریکٹ فلو / بغیر والو بائی پاس پانی (12 نوزلز)</span>
     <span class="acc-pill"><span id="pillBypSummary">0.00 L</span> <span class="arr">▼</span></span>
   </button>
   <div id="secBypass" class="acc-body" style="border-color:#fca5a5;">
-    <div style="font-size:11px; font-weight:800; color:#991b1b; background:#fef2f2; border:1px solid #fecaca; padding:6px 8px; border-radius:8px; margin-bottom:8px;">
-      ⚠️ جب 12 نوزلز میں سے کسی کا والو بند (OFF) ہو یا تار اتار کر ڈائریکٹ پائپ سے پانی نکالا جائے، تو اس نوزل کے اپنے سیٹ کردہ پلسز کے مطابق یہاں خودکار لیٹر گنے جاتے ہیں۔
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+      <span class="sec-title" style="margin:0; color:#991b1b;">⚠️ بغیر والو پانی نکلنے کا ریکارڈ</span>
+      <span class="pin-tag" id="rateBypBadge">ریٹ: Rs. 0.00 / L</span>
     </div>
-    <div class="top-counters">
-      <div class="cnt-box red-life-box">
-        <div class="cnt-label">کل بیک اپ بائی پاس (Lifetime)</div>
-        <div class="cnt-num" id="lifeBypassL">0.00 L</div>
+    <div class="water-mini-grid">
+      <div class="byp-box-life">
+        <div class="w-mini-lbl" style="color:#b91c1c;">کل بیک اپ بائی پاس (Lifetime)</div>
+        <div class="w-mini-val" style="color:#991b1b; font-size:19px;">
+          <span style="direction:ltr;" id="lifeBypassL">0.00 L</span>
+          <span class="cycle-pill red" id="lifeBypCnt">گنتی: 0</span>
+        </div>
       </div>
-      <div class="cnt-box red-pend-box">
-        <div class="cnt-label">پینڈنگ بائی پاس (6h ٹرانسفر)</div>
-        <div class="cnt-num" id="pendBypassL">0.00 L</div>
+      <div class="byp-box-pend">
+        <div class="w-mini-lbl" style="color:#b45309;">پینڈنگ بائی پاس (6h ٹرانسفر)</div>
+        <div class="w-mini-val" style="color:#92400e; font-size:19px;">
+          <span style="direction:ltr;" id="pendBypassL">0.00 L</span>
+          <span class="cycle-pill amber" id="pendBypCnt">گنتی: 0</span>
+        </div>
       </div>
     </div>
 
-    <button type="button" class="hist-toggle-btn red-hist-btn" onclick="toggleDrawer('bypDrawer', 'bypArrow')">
-      <span>📋 بغیر والو پانی نکلنے کی ہسٹری (<span id="bypCountBadge">0</span>)</span>
-      <span id="bypArrow">▼ کھولیں</span>
+    <button type="button" class="hist-toggle-btn red-btn" onclick="toggleDrawer('bypHistDrawer', 'bypHistArrow')">
+      <span>📋 بغیر والو پانی نکلنے کی ہسٹری (<span id="bypHistCountBadge">0</span>)</span>
+      <span id="bypHistArrow">▼ کھولیں</span>
     </button>
-    <div class="hist-drawer" id="bypDrawer" style="margin-bottom:0;">
-      <div id="bypListContainer" class="hist-empty">ابھی کوئی بائی پاس ریکارڈ نہیں</div>
+    <div class="hist-drawer" id="bypHistDrawer">
+      <div id="bypHistListContainer" class="hist-empty">کوئی بائی پاس ریکارڈ نہیں (تمام نوزلز محفوظ ہیں)</div>
     </div>
   </div>
 
@@ -1489,7 +1821,7 @@ String buildOfflineAppHtml() {
     <button class="sync-now-btn" onclick="syncNow()">☁️ ابھی فائر بیس بھیجیں</button>
   </div>
 
-  <!-- 12 نوزلز سائیڈ ٹیبز اور کارڈز (پہلے والا خوبصورت ڈیزائن برقرار) -->
+  <!-- 12 نوزلز سائیڈ ٹیبز اور کارڈز -->
   <div class="tabs">
     <button class="tab active" id="tab1" onclick="switchSide(1)">سائیڈ 1 (نوزل 1 تا 6)</button>
     <button class="tab" id="tab2" onclick="switchSide(2)">سائیڈ 2 (نوزل 7 تا 12)</button>
@@ -1595,7 +1927,6 @@ String buildOfflineAppHtml() {
             <span id="act_${i}">رواں پلس: ${nz.act} / ${nz.tgt}</span>
             <span id="cnt_${i}">500ml: ${nz.b500} | 1500ml: ${nz.b1500}</span>
           </div>
-          <div class="byp-nz-tag" id="byp_${i}">🚨 بغیر والو فلو: ${Number(nz.bypL || 0).toFixed(2)} L</div>
         `;
         grid.appendChild(card);
       }
@@ -1611,8 +1942,6 @@ String buildOfflineAppHtml() {
         if (actEl) actEl.innerText = `رواں پلس: ${nz.act} / ${nz.tgt}`;
         const cntEl = document.getElementById(`cnt_${i}`);
         if (cntEl) cntEl.innerText = `500ml: ${nz.b500} | 1500ml: ${nz.b1500}`;
-        const bypEl = document.getElementById(`byp_${i}`);
-        if (bypEl) bypEl.innerText = `🚨 بغیر والو فلو: ${Number(nz.bypL || 0).toFixed(2)} L`;
       }
     }
   }
@@ -1682,42 +2011,52 @@ String buildOfflineAppHtml() {
       }
       updateGroupBanner();
 
-      // پٹیوں کے خلاصہ بیجز
       document.getElementById('pillBotSummary').innerText = `500:${d.total500} | 1500:${d.total1500}`;
       document.getElementById('pill19Summary').innerText = `آخری: ${Number(d.lastTxL).toFixed(2)} L`;
       document.getElementById('pillBypSummary').innerText = `${Number(d.lifeBypassL).toFixed(2)} L`;
 
-      // پٹی 1 ڈیٹا
       document.getElementById('life500').innerText = d.life500;
       document.getElementById('life1500').innerText = d.life1500;
       document.getElementById('tot500').innerText = d.total500;
       document.getElementById('tot1500').innerText = d.total1500;
 
-      // پٹی 2 ڈیٹا
       document.getElementById('rate19LBadge').innerText = 'ریٹ: Rs. ' + Number(d.rate19L).toFixed(2) + ' / L';
+      document.getElementById('rateWashBadge').innerText = 'ریٹ: Rs. ' + Number(d.rateWash).toFixed(2) + ' / L';
+      document.getElementById('rateBypBadge').innerText = 'ریٹ: Rs. ' + Number(d.rateByp).toFixed(2) + ' / L';
+
       document.getElementById('lastTxLiters').innerText = Number(d.lastTxL).toFixed(2) + ' L';
       document.getElementById('lastTxAmount').innerText = 'Rs. ' + Math.round(Number(d.lastTxAmt));
       document.getElementById('lastTxTime').innerText = d.lastTxTime || 'ابھی کوئی ٹرانزیکشن نہیں';
 
       document.getElementById('life19L').innerText = Number(d.life19L).toFixed(2) + ' L';
-      document.getElementById('lifeWash').innerText = Number(d.lifeWash).toFixed(2) + ' L';
+      document.getElementById('life19LCnt').innerText = 'گنتی: ' + d.life19LCnt;
       document.getElementById('pend19L').innerText = Number(d.pend19L).toFixed(2) + ' L';
+      document.getElementById('pend19LCnt').innerText = 'گنتی: ' + d.pend19LCnt;
+
+      document.getElementById('lifeWash').innerText = Number(d.lifeWash).toFixed(2) + ' L';
+      document.getElementById('lifeWashCnt').innerText = 'گنتی: ' + d.lifeWashCnt;
       document.getElementById('pendWash').innerText = Number(d.pendWash).toFixed(2) + ' L';
+      document.getElementById('pendWashCnt').innerText = 'گنتی: ' + d.pendWashCnt;
 
       document.getElementById('life19LPulses').innerText = 'کل پلس: ' + d.life19LP + ' (پلس/L: ' + d.ppl19L + ')';
       document.getElementById('lifeWashPulses').innerText = 'کل پلس: ' + d.lifeWashP + ' (پلس/L: ' + d.pplWash + ')';
       document.getElementById('pend19LPulses').innerText = 'پینڈنگ پلس: ' + d.pend19LP;
       document.getElementById('pendWashPulses').innerText = 'پینڈنگ پلس: ' + d.pendWashP;
 
+      document.getElementById('lifeBypassL').innerText = Number(d.lifeBypassL).toFixed(2) + ' L';
+      document.getElementById('lifeBypCnt').innerText = 'گنتی: ' + d.lifeBypCnt;
+      document.getElementById('pendBypassL').innerText = Number(d.pendBypassL).toFixed(2) + ' L';
+      document.getElementById('pendBypCnt').innerText = 'گنتی: ' + d.pendBypCnt;
+
       const histList = d.history || [];
       document.getElementById('histCountBadge').innerText = histList.length;
       const histContainer = document.getElementById('histListContainer');
       if (histList.length > 0) {
         histContainer.className = '';
-        histContainer.innerHTML = histList.slice().reverse().map(h => `
+        histContainer.innerHTML = histList.map((h, idx) => `
           <div class="hist-item">
             <div>
-              <div class="hist-liters">💧 ${Number(h.l).toFixed(2)} L</div>
+              <div class="hist-liters">💧 #${histList.length - idx} — <span style="direction:ltr;">${Number(h.l).toFixed(2)} L</span></div>
               <div class="hist-dt">🕒 ${h.dt} (${h.dur})</div>
             </div>
             <div class="hist-amt">Rs. ${Math.round(Number(h.amt))}</div>
@@ -1728,26 +2067,23 @@ String buildOfflineAppHtml() {
         histContainer.innerText = 'ابھی کوئی ہسٹری موجود نہیں';
       }
 
-      // پٹی 3 بائی پاس ڈیٹا
-      document.getElementById('lifeBypassL').innerText = Number(d.lifeBypassL).toFixed(2) + ' L';
-      document.getElementById('pendBypassL').innerText = Number(d.pendBypassL).toFixed(2) + ' L';
       const bypList = d.bypassHistory || [];
-      document.getElementById('bypCountBadge').innerText = bypList.length;
-      const bypContainer = document.getElementById('bypListContainer');
+      document.getElementById('bypHistCountBadge').innerText = bypList.length;
+      const bypContainer = document.getElementById('bypHistListContainer');
       if (bypList.length > 0) {
         bypContainer.className = '';
-        bypContainer.innerHTML = bypList.slice().reverse().map(b => `
-          <div class="hist-item" style="border-right:3px solid #ef4444;">
+        bypContainer.innerHTML = bypList.map((b, idx) => `
+          <div class="hist-item">
             <div>
-              <div style="font-size:13px; font-weight:900; color:#b91c1c;">🚨 نوزل نمبر ${b.nz} (بغیر والو)</div>
+              <div class="hist-liters" style="color:#b91c1c;">🚨 #${bypList.length - idx} — نوزل نمبر ${b.nz} (بغیر والو)</div>
               <div class="hist-dt">🕒 ${b.dt} (${b.dur})</div>
             </div>
-            <div class="hist-amt" style="background:#fee2e2; color:#b91c1c;">+${Number(b.l).toFixed(2)} L</div>
+            <div class="hist-amt red-tag">${Number(b.l).toFixed(2)} L</div>
           </div>
         `).join('');
       } else {
         bypContainer.className = 'hist-empty';
-        bypContainer.innerText = 'ابھی کوئی بائی پاس ریکارڈ نہیں';
+        bypContainer.innerText = 'کوئی بائی پاس ریکارڈ نہیں (تمام نوزلز محفوظ ہیں)';
       }
 
       document.getElementById('wifiStat').innerText = d.wifiConnected ? 'آن لائن (متصل)' : 'آف لائن';
@@ -1777,9 +2113,8 @@ void handleStatus() {
   long l19P = 0, p19P = 0;
   long lWashP = 0, pWashP = 0;
   int ppl19 = 450, pplWash = 450;
-  double lifeBypassTotal = 0.0;
-  double pendBypassTotal = 0.0;
-  double nzBypassLiters[12] = {0};
+  double lifeBypL = 0.0;
+  double pendBypL = 0.0;
 
   portENTER_CRITICAL(&counterMux);
   life500 = moduleLifetime500;
@@ -1793,10 +2128,9 @@ void handleStatus() {
   for (int i = 0; i < 12; i++) {
     total500 += nozzleBottles500[i];
     total1500 += nozzleBottles1500[i];
-    int pplNz = (nozzlePulses500[i] > 0) ? (nozzlePulses500[i] * 2) : 450;
-    nzBypassLiters[i] = (double)nozzleBypassLifePulses[i] / (double)pplNz;
-    lifeBypassTotal += nzBypassLiters[i];
-    pendBypassTotal += (double)nozzleBypassPendPulses[i] / (double)pplNz;
+    double pplNz = getNozzleBypassPPL(i);
+    lifeBypL += (double)nozzleBypassLifePulses[i] / pplNz;
+    pendBypL += (double)nozzleBypassPendPulses[i] / pplNz;
   }
   portEXIT_CRITICAL(&counterMux);
 
@@ -1810,6 +2144,8 @@ void handleStatus() {
   json += "\"side2Enabled\":" + String(side2Enabled ? "true" : "false") + ",";
   json += "\"flashOk\":" + String(flashWriteOk ? "true" : "false") + ",";
   json += "\"rate19L\":" + String(pricePerLiter19L, 2) + ",";
+  json += "\"rateWash\":" + String(pricePerLiterWash, 2) + ",";
+  json += "\"rateByp\":" + String(pricePerLiterBypass, 2) + ",";
   json += "\"lastTxL\":" + String(last19LTxLiters, 2) + ",";
   json += "\"lastTxAmt\":" + String(last19LTxAmount, 2) + ",";
   json += "\"lastTxTime\":\"" + last19LTxTime + "\",";
@@ -1818,17 +2154,23 @@ void handleStatus() {
   json += "\"total500\":" + String(total500) + ",";
   json += "\"total1500\":" + String(total1500) + ",";
   json += "\"life19L\":" + String(l19Liters, 2) + ",";
-  json += "\"lifeWash\":" + String(lWashLiters, 2) + ",";
+  json += "\"life19LCnt\":" + String(lifetime19LCount) + ",";
   json += "\"pend19L\":" + String(p19Liters, 2) + ",";
+  json += "\"pend19LCnt\":" + String(pending19LCount) + ",";
+  json += "\"lifeWash\":" + String(lWashLiters, 2) + ",";
+  json += "\"lifeWashCnt\":" + String(lifetimeWashCount) + ",";
   json += "\"pendWash\":" + String(pWashLiters, 2) + ",";
-  json += "\"lifeBypassL\":" + String(lifeBypassTotal, 2) + ",";
-  json += "\"pendBypassL\":" + String(pendBypassTotal, 2) + ",";
+  json += "\"pendWashCnt\":" + String(pendingWashCount) + ",";
   json += "\"life19LP\":" + String(l19P) + ",";
   json += "\"lifeWashP\":" + String(lWashP) + ",";
   json += "\"pend19LP\":" + String(p19P) + ",";
   json += "\"pendWashP\":" + String(pWashP) + ",";
   json += "\"ppl19L\":" + String(ppl19) + ",";
   json += "\"pplWash\":" + String(pplWash) + ",";
+  json += "\"lifeBypassL\":" + String(lifeBypL, 2) + ",";
+  json += "\"lifeBypCnt\":" + String(lifetimeBypassCount) + ",";
+  json += "\"pendBypassL\":" + String(pendBypL, 2) + ",";
+  json += "\"pendBypCnt\":" + String(pendingBypassCount) + ",";
   json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
   json += "\"lastSync\":\"" + lastTransferStatus + "\",";
   json += "\"history\":[";
@@ -1862,8 +2204,7 @@ void handleStatus() {
     json += "\"act\":" + String(nozzleActivePulses[i]) + ",";
     json += "\"tgt\":" + String(nozzleTargetPulses[i]) + ",";
     json += "\"b500\":" + String(nozzleBottles500[i]) + ",";
-    json += "\"b1500\":" + String(nozzleBottles1500[i]) + ",";
-    json += "\"bypL\":" + String(nzBypassLiters[i], 2);
+    json += "\"b1500\":" + String(nozzleBottles1500[i]);
     json += "}";
   }
   json += "]}";
@@ -1930,8 +2271,8 @@ void setup() {
 
   pinMode(FLOW_19L_PIN, INPUT_PULLUP);
   pinMode(FLOW_WASH_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(FLOW_19L_PIN), isrFlow19L, FALLING);
-  attachInterrupt(digitalPinToInterrupt(FLOW_WASH_PIN), isrFlowWash, FALLING);
+  attachInterrupt(digitalPinToInterrupt(FLOW_19L_PIN), isrFlow19L, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(FLOW_WASH_PIN), isrFlowWash, CHANGE);
 
   void (*isrTable[12])() = {
     nzISR0, nzISR1, nzISR2, nzISR3, nzISR4, nzISR5,
@@ -1943,7 +2284,7 @@ void setup() {
     digitalWrite(VALVE_PINS[i], HIGH);
 
     pinMode(SENSOR_PINS[i], INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(SENSOR_PINS[i]), isrTable[i], FALLING);
+    attachInterrupt(digitalPinToInterrupt(SENSOR_PINS[i]), isrTable[i], CHANGE);
   }
 
   loadSavedDataFromFlash();
@@ -1976,7 +2317,8 @@ void loop() {
   updatePushButtons();
   processCompletedNozzles();
   monitor19LValveSession();
-  monitorNozzleBypassFlows();
+  monitorWashSession();
+  monitorBypassSessions();
 
   unsigned long now = millis();
   if (WiFi.status() != WL_CONNECTED && (now - lastWifiRetryMs >= 10000)) {
@@ -1990,8 +2332,10 @@ void loop() {
     downloadSettingsFromAdmin();
   }
 
-  if (washFlashDirty && (now - lastWashPulseMillis >= WASH_FLASH_SAVE_MS)) {
-    saveAllToFlashNow();
+  if (bypassFlashDirty) {
+    bool anyOpen = false;
+    for (int i = 0; i < 12; i++) if (nzBypassSessionOpen[i]) anyOpen = true;
+    if (!anyOpen) saveAllToFlashNow();
   }
 
   if (now - lastDownloadSettingsMs >= DOWNLOAD_INTERVAL_MS) {
