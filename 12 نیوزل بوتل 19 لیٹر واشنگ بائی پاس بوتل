@@ -27,7 +27,7 @@ const unsigned long WASH_SESSION_STOP_MS    = 80UL;
 const long WASH_PULSES_PER_BOTTLE           = 45L;
 const unsigned long VALVE_19L_STOP_MS       = 3000UL;
 const unsigned long BYPASS_SESSION_STOP_MS  = 1200UL;
-const unsigned long MAX_VALVE_OPEN_MS       = 45000UL; // Fail-safe: سینسر رک جائے تو بھی والو کھلا نہ رہے
+const unsigned long MAX_VALVE_OPEN_MS       = 45000UL;
 
 // 4. ہارڈویئر پنز (ESP32-S3 میپنگ)
 #define PUSH_BTN_1_6_PIN 1
@@ -61,7 +61,6 @@ const int SENSOR_PINS[12] = {
   38, 39, 40, 41, 42, 47
 };
 
-// نرم و مستحکم اینٹی نوائز فلٹر (پلسز مس نہ ہوں)
 const unsigned long MIN_VALID_LOW_US     = 1200UL;
 const unsigned long MIN_VALID_HIGH_US    = 1000UL;
 const unsigned long MIN_PULSE_PERIOD_US  = 3000UL;
@@ -255,7 +254,7 @@ unsigned long lastFailedTransferRetryMs = 0;
 unsigned long lastDownloadSettingsMs = 0;
 bool bootTransferCompleted = false;
 
-String lastTransferStatus = "پاور آن — وائی فائی جڑتے ہی فوری ڈیٹا ٹرانسفر ہوگا";
+String lastTransferStatus = "پاور آن — وائی فائی جڑتے ہی کنفرم ٹرانسفر ہوگا";
 
 portMUX_TYPE counterMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -812,7 +811,6 @@ void processCompletedNozzles() {
   bool anyBottleCompleted = false;
 
   for (int i = 0; i < 12; i++) {
-    // Fail-safe کٹ آف: اگر نوزل زیادہ دیر تک کھلی رہے تو لازمی بند کریں
     if (nozzleIsOn[i] && !nozzleStopRequested[i] && nozzleStartMs[i] > 0 && (nowMs - nozzleStartMs[i]) >= MAX_VALVE_OPEN_MS) {
       digitalWrite(VALVE_PINS[i], HIGH);
       nozzleIsOn[i] = false;
@@ -843,7 +841,8 @@ void processCompletedNozzles() {
   }
 
   if (anyBottleCompleted) {
-    scheduleFlashSave();
+    // اپ ڈیٹ: ہر مکمل بوتل پر فوری NVS میں محفوظ
+    saveAllToFlashNow();
   }
 }
 
@@ -1269,6 +1268,8 @@ bool transfer48hBottlesToFirebase(String triggerLabel, String adminPullNote = ""
     return false;
   }
 
+  lastTransferStatus = "⏳ فائر بیس میں کنفرم ٹرانسفر جاری...";
+
   long batch500[12] = {0}, batch1500[12] = {0};
   long total500 = 0, total1500 = 0;
   long batch19LPulses = 0, batchWashPulses = 0;
@@ -1400,6 +1401,7 @@ bool transfer48hBottlesToFirebase(String triggerLabel, String adminPullNote = ""
   HTTPClient batchPost;
   batchPost.setReuse(false);
   batchPost.setTimeout(4000);
+  int batchCode = -1;
   if (batchPost.begin(client, batchUrl)) {
     batchPost.addHeader("Content-Type", "application/json");
     unsigned long ep = getEpochSeconds();
@@ -1413,8 +1415,13 @@ bool transfer48hBottlesToFirebase(String triggerLabel, String adminPullNote = ""
                    ",\"life_500ml\":" + String(snapLife500) + ",\"life_1500ml\":" + String(snapLife1500) +
                    ",\"life_19l_liters\":" + String(life19LLiters, 2) + ",\"life_wash_liters\":" + String(lifeWashLiters, 2) +
                    ",\"life_bypass_liters\":" + String(lifeBypassLitersTotal, 2) + ",\"timestamp\":" + String(tsMs) + "}";
-    batchPost.POST(bJson);
+    batchCode = batchPost.POST(bJson);
     batchPost.end();
+  }
+  // اپ ڈیٹ: بیچ لاگ کنفرم نہ ہو تو پینڈنگ کم نہ کریں
+  if (batchCode != 200 && batchCode != 201) {
+    lastTransferStatus = "⚠️ بیچ لاگ تصدیق فیل (" + String(batchCode) + ") — پینڈنگ محفوظ ہے";
+    return false;
   }
 
   portENTER_CRITICAL(&counterMux);
